@@ -1,0 +1,81 @@
+"""
+RoLoRA — Rotational LoRA with tanh stabilisation.
+
+    W_eff = W (I + α/r · A @ tanh(B))
+
+Quick start (real model)
+─────────────────────────
+    from rolora import RoLoRAConfig, inject_rolora, QWEN25_TARGET_MODULES
+
+    config = RoLoRAConfig(r=16, alpha=32, target_modules=list(QWEN25_TARGET_MODULES))
+    model  = inject_rolora(my_model, config)
+
+Quick start (synthetic / test)
+───────────────────────────────
+    from rolora import RoLoRAConfig, inject_rolora, print_trainable_params
+
+    config = RoLoRAConfig(r=4, alpha=4, target_modules=["q_proj", "v_proj"])
+    model  = inject_rolora(my_model, config)
+    print_trainable_params(model)
+"""
+
+from .config import (
+    HFTrainingConfig,
+    LoRAConfig,
+    QWEN25_ALL_MODULES,
+    QWEN25_ATTN_MODULES,
+    QWEN25_TARGET_MODULES,
+    RoLoRAConfig,
+    TrainingConfig,
+)
+from .layers import LoRALinear, RoLoRALinear
+from .losses import (
+    compute_geometry_loss,
+    decorrelation_reg,
+    orthogonal_reg,
+    representation_entropy_reg,
+    spectral_reg,
+    token_separation_reg,
+)
+from .model import (
+    adapter_summary,
+    get_adapter_state_dict,
+    inject_lora,
+    inject_rolora,
+    load_adapter_state_dict,
+    merge_adapter_weights,
+    print_trainable_params,
+    unmerge_adapter_weights,
+)
+
+__all__ = [
+    # Config
+    "RoLoRAConfig",
+    "LoRAConfig",
+    "TrainingConfig",
+    "HFTrainingConfig",
+    # Qwen 2.5 presets
+    "QWEN25_TARGET_MODULES",
+    "QWEN25_ATTN_MODULES",
+    "QWEN25_ALL_MODULES",
+    # Layers
+    "RoLoRALinear",
+    "LoRALinear",
+    # Injection
+    "inject_rolora",
+    "inject_lora",
+    "merge_adapter_weights",
+    "unmerge_adapter_weights",
+    # Diagnostics
+    "print_trainable_params",
+    "adapter_summary",
+    "get_adapter_state_dict",
+    "load_adapter_state_dict",
+    # Losses
+    "spectral_reg",
+    "orthogonal_reg",
+    "decorrelation_reg",
+    "token_separation_reg",
+    "representation_entropy_reg",
+    "compute_geometry_loss",
+]
