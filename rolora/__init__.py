@@ -37,6 +37,7 @@ from .losses import (
     spectral_reg,
     token_separation_reg,
 )
+from .load import load_adapter
 from .model import (
     adapter_summary,
     get_adapter_state_dict,
@@ -61,11 +62,12 @@ __all__ = [
     # Layers
     "RoLoRALinear",
     "LoRALinear",
-    # Injection
+    # Injection & loading
     "inject_rolora",
     "inject_lora",
     "merge_adapter_weights",
     "unmerge_adapter_weights",
+    "load_adapter",
     # Diagnostics
     "print_trainable_params",
     "adapter_summary",
