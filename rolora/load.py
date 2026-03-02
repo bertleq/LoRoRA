@@ -84,7 +84,7 @@ def _build_lora_config(weights: dict, training_cfg: dict) -> LoRAConfig:
             leaf = parts[-2]          # e.g. "q_proj"
             if leaf not in target_modules:
                 target_modules.append(leaf)
-            r = weights[key].shape[-1]  # (in, r)  →  dim=-1
+            r = weights[key].shape[0]   # (r, in_features)  →  dim=0
 
     # alpha may have been stored in training_cfg (indirect)
     alpha = training_cfg.get("alpha", float(r))
