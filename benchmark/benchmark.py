@@ -29,12 +29,12 @@ GPU cluster quick start
 
 from __future__ import annotations
 
-import copy
 import gc
 import math
+import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -42,6 +42,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from rolora.config import (
+    CrossLoRAConfig,
     HFTrainingConfig,
     LoRAConfig,
     QWEN25_ATTN_MODULES,
@@ -49,8 +50,8 @@ from rolora.config import (
     RoLoRAConfig,
     TrainingConfig,
 )
-from rolora.layers import LoRALinear, RoLoRALinear
-from rolora.model import inject_lora, inject_rolora
+from rolora.layers import CrossLoRALinear, LoRALinear, RoLoRALinear
+from rolora.model import inject_cross_lora, inject_lora, inject_rolora
 from training.trainer import Trainer
 from training.dataset import make_lm_dataloaders, make_hf_dataloaders
 from .metrics import compute_all_metrics, representation_isotropy, representation_spread
@@ -195,6 +196,7 @@ class BenchmarkConfig:
     token_sep_reg_weight:  float = 1e-3
     include_rolora_orthogonal_init: bool = True
     include_rolora_skew_symmetric:  bool = False
+    include_cross_lora:             bool = True
 
 
 class BenchmarkResults:
@@ -319,6 +321,14 @@ class BenchmarkResults:
             plt.show()
 
 
+def _make_cross_lora_cfg(cfg: BenchmarkConfig) -> CrossLoRAConfig:
+    return CrossLoRAConfig(
+        r=cfg.r,
+        init_s=cfg.alpha / cfg.r,   # alpha/r mirrors LoRA's effective scale
+        target_modules=cfg.target_modules,
+    )
+
+
 def _make_rolora_cfg(cfg: BenchmarkConfig, **overrides) -> RoLoRAConfig:
     base = dict(
         r=cfg.r, alpha=cfg.alpha, target_modules=cfg.target_modules,
@@ -411,14 +421,16 @@ def run_benchmark(
     results = BenchmarkResults(config)
 
     methods: List[Tuple[str, str, Any]] = [
-        ("LoRA (baseline)",  "lora",   LoRAConfig(r=config.r, alpha=config.alpha, target_modules=config.target_modules)),
-        ("RoLoRA (kaiming)", "rolora", _make_rolora_cfg(config, init_lora_A="kaiming")),
+        ("LoRA (baseline)",  "lora",       LoRAConfig(r=config.r, alpha=config.alpha, target_modules=config.target_modules)),
+        ("RoLoRA (kaiming)", "rolora",     _make_rolora_cfg(config, init_lora_A="kaiming")),
     ]
     if config.include_rolora_orthogonal_init:
         methods.append(("RoLoRA (ortho init)", "rolora", _make_rolora_cfg(config, init_lora_A="orthogonal")))
     methods.append(("RoLoRA + ortho reg", "rolora", _make_rolora_cfg(config, use_orthogonal_reg=True, orthogonal_reg_weight=1e-3)))
     if config.include_rolora_skew_symmetric and config.hidden_dim <= 128:
         methods.append(("RoLoRA (skew-sym)", "rolora", _make_rolora_cfg(config, skew_symmetric=True)))
+    if config.include_cross_lora:
+        methods.append(("CrossLoRA", "cross_lora", _make_cross_lora_cfg(config)))
 
     for name, kind, adapter_cfg in methods:
         if verbose:
@@ -428,6 +440,9 @@ def run_benchmark(
         if kind == "rolora":
             inject_rolora(model, adapter_cfg)
             rolora_cfg_trainer = adapter_cfg
+        elif kind == "cross_lora":
+            inject_cross_lora(model, adapter_cfg)
+            rolora_cfg_trainer = None
         else:
             inject_lora(model, adapter_cfg)
             rolora_cfg_trainer = None
@@ -557,6 +572,10 @@ class HFBenchmarkConfig:
     include_rolora_kaiming:    bool = True
     include_rolora_orthogonal: bool = True
     include_rolora_ortho_reg:  bool = True
+    include_cross_lora:        bool = True
+
+    cross_lora_init_s: float = 0.01
+    """Initial value of the learnable scale s for CrossLoRA."""
 
     seed: int = 42
 
@@ -593,17 +612,6 @@ def load_model_and_tokenizer(cfg: HFBenchmarkConfig):
     )
     return model, tokenizer
 
-
-def _save_base_state(model: nn.Module) -> dict:
-    """Clone the base (non-adapter) parameter state for restoring between runs."""
-    return {k: v.clone() for k, v in model.named_parameters()}
-
-
-def _restore_base_state(model: nn.Module, state: dict) -> None:
-    """Restore a previously saved parameter state (in-place)."""
-    for name, param in model.named_parameters():
-        if name in state:
-            param.data.copy_(state[name])
 
 
 @torch.no_grad()
@@ -651,6 +659,15 @@ def _collect_hf_hidden_states(
         if out.hidden_states:
             parts.append(out.hidden_states[-1].cpu().float())
     return torch.cat(parts, dim=0) if parts else None
+
+
+def _make_hf_cross_lora_cfg(cfg: HFBenchmarkConfig) -> CrossLoRAConfig:
+    return CrossLoRAConfig(
+        r=cfg.r,
+        init_s=cfg.cross_lora_init_s,
+        dropout=cfg.dropout,
+        target_modules=cfg.target_modules,
+    )
 
 
 def _make_hf_rolora_cfg(cfg: HFBenchmarkConfig, **overrides) -> RoLoRAConfig:
@@ -807,6 +824,9 @@ def run_hf_benchmark(
                                             use_orthogonal_reg=True,
                                             orthogonal_reg_weight=1e-3)))
 
+    if config.include_cross_lora:
+        methods.append(("CrossLoRA", "cross_lora", _make_hf_cross_lora_cfg(config)))
+
     # ── Measure baseline ──────────────────────────────────────────────────
     if verbose:
         print("\nMeasuring baseline (untrained model) val loss …")
@@ -835,6 +855,9 @@ def run_hf_benchmark(
         if method_type == "rolora":
             inject_rolora(model, adapter_cfg)
             rolora_cfg_trainer = adapter_cfg
+        elif method_type == "cross_lora":
+            inject_cross_lora(model, adapter_cfg)
+            rolora_cfg_trainer = None
         else:
             inject_lora(model, adapter_cfg)
             rolora_cfg_trainer = None
@@ -903,5 +926,3 @@ def run_hf_benchmark(
     return results
 
 
-# ── Avoid import error if os not imported at module level ──────────────────
-import os  # noqa: E402 (needed for run_output_dir inside the function above)

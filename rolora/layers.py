@@ -1,5 +1,5 @@
 """
-RoLoRA and LoRA linear layers.
+RoLoRA, LoRA, and CrossLoRA linear layers.
 
 RoLoRA forward (efficient):
     output = W·x  +  (α/r) · (W·A) · (tanh(B)·x)
@@ -19,11 +19,28 @@ O(batch · (in·r + r·out)) — identical complexity to standard LoRA.
 Weight merge (for inference):
     W_merged = W + s · (W·A) · tanh(B)   [= (out×r)·(r×in) = out×in]
 
+CrossLoRA forward:
+    output = W·x  +  s · A · σ(B·x / √r)          ← free adapter
+                  +  s² · W·A · σ(B·x / √r)        ← W-amplified cross-term
+
+    B  ∈ ℝ^{r×in}   (lora_A in code)  Kaiming init
+    A  ∈ ℝ^{out×r}  (lora_B in code)  zero  init  → no-op at init
+    s               learnable scalar,  init_s
+    σ               softmax over the r dimension
+
+    Cross-term delivers two properties at once:
+      • free A removes the column-space constraint that limited RoLoRA
+      • W-amplification routes the adapter through W's learned features
+
+    merge_weights() is NOT supported: σ is input-dependent, so there is no
+    closed-form ΔW to fold into the base weight.
+
 Parameter count comparison (square layers, d_in ≈ d_out = d):
     Standard LoRA : r(d_in + d_out) ≈ 2rd
     RoLoRA        : r(d_in + d_in)  = 2rd  ← same for square layers
+    CrossLoRA     : r(d_in + d_out) ≈ 2rd  ← same as LoRA; +1 scalar (s)
     For FFN-up (d_out = 4d):
-        Standard LoRA: 5rd   RoLoRA: 2rd   ← RoLoRA is more efficient
+        Standard LoRA: 5rd   RoLoRA: 2rd   CrossLoRA: 5rd
 """
 
 from __future__ import annotations
@@ -355,4 +372,165 @@ class LoRALinear(nn.Module):
         return (
             f"in={self.in_features}, out={self.out_features}, "
             f"r={self.r}, scale={self.scaling:.4g}, merged={self.merged}"
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CrossLoRA — free adapter + W·W^T-amplified cross-term
+# ─────────────────────────────────────────────────────────────────────────────
+
+class CrossLoRALinear(nn.Module):
+    """
+    Linear layer with CrossLoRA adaptation.
+
+    Forward
+    ───────
+        h       = σ(B·x / √r)                    (batch, r)   attention weights
+        adapter = A · h                           (batch, out) free adapter output
+        cross   = (adapter @ W) @ W.T             (batch, out) W·W^T amplification
+        output  = W·x + s·adapter + s²·cross
+
+    where σ = softmax over the r dimension.
+
+    The cross-term (adapter @ W) @ W.T computes the output-space Gram matrix
+    W·W^T applied to the adapter.  For square W this equals W applied twice; for
+    rectangular W it projects through W^T then back through W, amplifying the
+    directions in W's range.  Two sequential matmuls, no (out×out) materialisation.
+
+    Parameters
+    ----------
+    lora_A : (r, in_features)   input  projection B — Kaiming init
+    lora_B : (out_features, r)  output projection A — zero   init → no-op at t=0
+    scale  : learnable scalar, initialised to init_s
+
+    Gradient flow
+    ─────────────
+    lora_B: ∂L/∂B = s·(I + s·WW^T)^T·∇_out·h^T   — non-zero from step 1 (σ > 0 always)
+    lora_A: ∂L/∂A ∝ B^T·…·∂σ/∂(Ax/√r)             — zero until B≠0, then step 2+
+
+    Notes
+    ─────
+    • merge_weights() is NOT supported — σ is input-dependent, no closed-form ΔW.
+    • s² keeps the cross-term negligible early in training; both terms grow together
+      as s is learned.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        r: int = 4,
+        init_s: float = 0.01,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+
+        self.in_features  = in_features
+        self.out_features = out_features
+        self.r = r
+
+        self.weight: nn.Parameter   # (out, in) — frozen, set by from_linear
+        self.bias:   Optional[nn.Parameter]
+
+        # Input projection B: (r, in) — Kaiming init
+        self.lora_A = nn.Parameter(torch.empty(r, in_features))
+        # Output projection A: (out, r) — zero init guarantees no-op at t=0
+        self.lora_B = nn.Parameter(torch.zeros(out_features, r))
+        # Learnable scale s — starts small so s² cross-term is negligible
+        self.scale  = nn.Parameter(torch.tensor(float(init_s)))
+
+        self.lora_dropout = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
+
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    # ── Factory ───────────────────────────────────────────────────────────
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        r: int = 4,
+        init_s: float = 0.01,
+        dropout: float = 0.0,
+    ) -> "CrossLoRALinear":
+        """Build a CrossLoRALinear from an existing nn.Linear (frozen)."""
+        layer = cls(
+            in_features=linear.in_features,
+            out_features=linear.out_features,
+            r=r,
+            init_s=init_s,
+            dropout=dropout,
+        )
+        layer.weight = nn.Parameter(linear.weight.data.clone(), requires_grad=False)
+        layer.bias   = (
+            nn.Parameter(linear.bias.data.clone(), requires_grad=False)
+            if linear.bias is not None else None
+        )
+        return layer
+
+    # ── Forward ───────────────────────────────────────────────────────────
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        base_out = F.linear(x, self.weight, self.bias)
+
+        # h = σ(B·x / √r),  shape (..., r)
+        h = F.softmax(
+            F.linear(self.lora_dropout(x), self.lora_A) / math.sqrt(self.r),
+            dim=-1,
+        )
+
+        # adapter = A·h,  shape (..., out)
+        adapter = F.linear(h, self.lora_B)
+
+        # cross = W·W^T · adapter via two matmuls (no large square materialisation)
+        # Step 1: (..., out) @ (out, in) → (..., in)
+        # Step 2: (..., in)  @ (in, out) → (..., out)
+        cross = (adapter @ self.weight) @ self.weight.T
+
+        s = self.scale
+        return base_out + s * adapter + s * s * cross
+
+    # ── Diagnostics ───────────────────────────────────────────────────────
+
+    def softmax_peakedness(self) -> float:
+        """
+        Average maximum softmax probability using the lora_A self-similarity matrix.
+
+        Range: [1/r, 1.0]
+          1/r  → uniform routing (adapter not yet selective)
+          ~1.0 → sparse routing  (each input maps to one dominant direction)
+        """
+        with torch.no_grad():
+            gram = F.softmax(
+                self.lora_A @ self.lora_A.T / math.sqrt(self.r), dim=-1,
+            )  # (r, r)
+            return gram.max(dim=-1).values.mean().item()
+
+    def update_norm(self) -> float:
+        """
+        Proxy for ||ΔW||_F using the uniform-σ approximation  E[σ] ≈ 1/r.
+
+        free  proxy : s   · ||lora_B @ lora_A||_F / r
+        cross proxy : s²  · ||W^T · lora_B @ lora_A / r||_F   (applied via W^T)
+        """
+        with torch.no_grad():
+            s      = self.scale.abs().item()
+            approx = self.lora_B @ self.lora_A / self.r           # (out, in)
+            free   = s   * approx.norm().item()
+            # W^T·approx^T: (in, out) @ (out, in)^T = (in, in) — too big for large models.
+            # Use ||W||_F as a spectral proxy instead.
+            cross  = s*s * self.weight.norm().item() * approx.norm().item()
+            return free + cross
+
+    def parameter_count(self) -> dict:
+        frozen = self.weight.numel() + (self.bias.numel() if self.bias is not None else 0)
+        return {
+            "trainable": self.lora_A.numel() + self.lora_B.numel() + 1,  # +1 for scale
+            "frozen":    frozen,
+        }
+
+    def extra_repr(self) -> str:
+        return (
+            f"in={self.in_features}, out={self.out_features}, "
+            f"r={self.r}, scale={self.scale.item():.4g}"
         )

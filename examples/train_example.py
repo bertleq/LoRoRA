@@ -1,5 +1,5 @@
 """
-Fine-tune Qwen 2.5 0.5B Instruct with RoLoRA on a JSON dataset.
+Fine-tune Qwen 2.5 0.5B Instruct with RoLoRA, LoRA, or CrossLoRA on a JSON dataset.
 
 Expected dataset format (JSON array or JSONL):
     [
@@ -13,14 +13,21 @@ Run on a GPU cluster:
         --dataset      data/train.json \\
         --val-dataset  data/val.json   \\
         --output-dir   ./outputs/run1  \\
+        --adapter      rolora          \\
         --epochs       3               \\
         --batch-size   4               \\
         --grad-accum   8               \\
         --r            16              \\
         --alpha        32
 
+Adapter types (--adapter):
+  rolora      RoLoRA  W(I + α/r · A @ tanh(B))          [default]
+  lora        LoRA    W + α/r · B_lora @ A_lora
+  cross_lora  CrossLoRA  W·x + s·A·σ(B·x/√r) + s²·W·W^T·A·σ(B·x/√r)
+
 The adapter weights (~50 MB for r=16) are saved to --output-dir.
 To merge them into the base model for deployment, pass --merge at the end.
+(merge is not supported for CrossLoRA.)
 """
 
 import argparse
@@ -32,11 +39,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import torch
 
 from rolora import (
+    CrossLoRAConfig,
     HFTrainingConfig,
+    LoRAConfig,
     QWEN25_ATTN_MODULES,
     QWEN25_ALL_MODULES,
     RoLoRAConfig,
     adapter_summary,
+    inject_cross_lora,
+    inject_lora,
     inject_rolora,
     merge_adapter_weights,
     print_trainable_params,
@@ -49,7 +60,7 @@ from training import Trainer, make_hf_dataloaders
 # ─────────────────────────────────────────────────────────────────────────────
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Fine-tune Qwen 2.5 0.5B with RoLoRA")
+    p = argparse.ArgumentParser(description="Fine-tune Qwen 2.5 0.5B with RoLoRA / LoRA / CrossLoRA")
 
     # Data
     p.add_argument("--dataset",      required=True, help="Path to train JSON / JSONL")
@@ -74,6 +85,9 @@ def parse_args():
     p.add_argument("--compile",      action="store_true", help="Enable torch.compile")
 
     # Adapter
+    p.add_argument("--adapter",      default="rolora",
+                   choices=["rolora", "lora", "cross_lora"],
+                   help="Adapter type: rolora | lora | cross_lora")
     p.add_argument("--r",            type=int,   default=16)
     p.add_argument("--alpha",        type=float, default=32.0)
     p.add_argument("--dropout",      type=float, default=0.05)
@@ -82,7 +96,9 @@ def parse_args():
                    help="'attn' = q/k/v/o_proj only.  'all' = + gate/up/down_proj")
     p.add_argument("--init",         default="orthogonal",
                    choices=["kaiming", "orthogonal", "gaussian"],
-                   help="Initialisation strategy for lora_A")
+                   help="[rolora only] Initialisation strategy for lora_A")
+    p.add_argument("--cross-lora-init-s", type=float, default=0.01,
+                   help="[cross_lora only] Initial value of learnable scale s")
 
     # Geometry regularisation
     p.add_argument("--ortho-reg",    type=float, default=0.0,
@@ -144,26 +160,46 @@ def main():
     total = sum(p.numel() for p in model.parameters())
     print(f"  Base model params: {total:,}  ({total/1e6:.1f} M)")
 
-    # ── 2. Inject RoLoRA ──────────────────────────────────────────────────
+    # ── 2. Inject adapter ─────────────────────────────────────────────────
     target_modules = list(QWEN25_ALL_MODULES if args.target == "all" else QWEN25_ATTN_MODULES)
+    rolora_config  = None   # only set for RoLoRA (used by Trainer for geometry losses)
 
-    rolora_config = RoLoRAConfig(
-        r=args.r,
-        alpha=args.alpha,
-        dropout=args.dropout,
-        target_modules=target_modules,
-        init_lora_A=args.init,
-        init_lora_B="zeros",
+    if args.adapter == "rolora":
+        rolora_config = RoLoRAConfig(
+            r=args.r,
+            alpha=args.alpha,
+            dropout=args.dropout,
+            target_modules=target_modules,
+            init_lora_A=args.init,
+            init_lora_B="zeros",
+            use_orthogonal_reg=(args.ortho_reg > 0),
+            orthogonal_reg_weight=args.ortho_reg,
+            use_token_sep_reg=(args.token_sep_reg > 0),
+            token_sep_reg_weight=args.token_sep_reg,
+        )
+        print(f"\nInjecting RoLoRA (r={args.r}, alpha={args.alpha}, init={args.init}) …")
+        inject_rolora(model, rolora_config)
 
-        use_orthogonal_reg=(args.ortho_reg > 0),
-        orthogonal_reg_weight=args.ortho_reg,
+    elif args.adapter == "lora":
+        lora_config = LoRAConfig(
+            r=args.r,
+            alpha=args.alpha,
+            dropout=args.dropout,
+            target_modules=target_modules,
+        )
+        print(f"\nInjecting LoRA (r={args.r}, alpha={args.alpha}) …")
+        inject_lora(model, lora_config)
 
-        use_token_sep_reg=(args.token_sep_reg > 0),
-        token_sep_reg_weight=args.token_sep_reg,
-    )
+    else:  # cross_lora
+        cross_lora_config = CrossLoRAConfig(
+            r=args.r,
+            init_s=args.cross_lora_init_s,
+            dropout=args.dropout,
+            target_modules=target_modules,
+        )
+        print(f"\nInjecting CrossLoRA (r={args.r}, init_s={args.cross_lora_init_s}) …")
+        inject_cross_lora(model, cross_lora_config)
 
-    print(f"\nInjecting RoLoRA (r={args.r}, alpha={args.alpha}, init={args.init}) …")
-    inject_rolora(model, rolora_config)
     print_trainable_params(model)
     print("\n" + adapter_summary(model))
 
@@ -240,7 +276,7 @@ def main():
         print(f"Final val loss : {final_loss:.4f}")
         print(f"Final ppl      : {final_ppl:.2f}")
 
-    if history.tanh_saturation:
+    if args.adapter == "rolora" and history.tanh_saturation:
         sat = history.tanh_saturation[-1]
         print(f"Tanh saturation: {sat:.2%}", end="")
         if sat > 0.3:
@@ -249,12 +285,15 @@ def main():
 
     # ── 8. Merge (optional) ───────────────────────────────────────────────
     if args.merge:
-        print("\nMerging adapter weights into base model …")
-        merge_adapter_weights(model)
-        merged_path = os.path.join(args.output_dir, "merged")
-        model.save_pretrained(merged_path)
-        tokenizer.save_pretrained(merged_path)
-        print(f"  Merged model saved to {merged_path}")
+        if args.adapter == "cross_lora":
+            print("\n⚠  --merge is not supported for CrossLoRA (σ is input-dependent).  Skipping.")
+        else:
+            print("\nMerging adapter weights into base model …")
+            merge_adapter_weights(model)
+            merged_path = os.path.join(args.output_dir, "merged")
+            model.save_pretrained(merged_path)
+            tokenizer.save_pretrained(merged_path)
+            print(f"  Merged model saved to {merged_path}")
 
     print("\nDone.")
 

@@ -1,5 +1,5 @@
 """
-Benchmark RoLoRA variants against standard LoRA on Qwen 2.5 0.5B Instruct.
+Benchmark RoLoRA variants against standard LoRA and CrossLoRA on Qwen 2.5 0.5B Instruct.
 
 Two modes:
 
@@ -20,6 +20,7 @@ Variants compared (HF mode):
   - RoLoRA with Kaiming init
   - RoLoRA with orthogonal init
   - RoLoRA + orthogonality regularisation
+  - CrossLoRA (W·x + s·A·σ(B·x/√r) + s²·W·W^T·A·σ(B·x/√r))
 
 Metrics reported:
   - Convergence AUC (area under loss curve, lower = better)
@@ -121,6 +122,9 @@ def parse_args():
     p.add_argument("--no-kaiming",     action="store_true", help="Skip RoLoRA Kaiming variant")
     p.add_argument("--no-ortho-init",  action="store_true", help="Skip RoLoRA orthogonal-init variant")
     p.add_argument("--no-ortho-reg",   action="store_true", help="Skip RoLoRA + ortho-reg variant")
+    p.add_argument("--no-cross-lora",  action="store_true", help="Skip CrossLoRA variant")
+    p.add_argument("--cross-lora-init-s", type=float, default=0.01,
+                   help="Initial value of the learnable scale s for CrossLoRA")
 
     # ── Output ────────────────────────────────────────────────────────────
     p.add_argument("--plot",      action="store_true", help="Show matplotlib comparison plot")
@@ -220,6 +224,7 @@ def main():
             seed=args.seed,
             include_rolora_orthogonal_init=not args.no_ortho_init,
             include_rolora_skew_symmetric=False,
+            include_cross_lora=not args.no_cross_lora,
         )
         results = run_benchmark(config, verbose=True)
 
@@ -286,14 +291,23 @@ def main():
             include_rolora_kaiming=not args.no_kaiming,
             include_rolora_orthogonal=not args.no_ortho_init,
             include_rolora_ortho_reg=not args.no_ortho_reg,
+            include_cross_lora=not args.no_cross_lora,
+            cross_lora_init_s=args.cross_lora_init_s,
         )
 
         eff_batch = args.batch_size * args.grad_accum
+        variants = []
+        if not args.no_lora:        variants.append("LoRA")
+        if not args.no_kaiming:     variants.append("RoLoRA (kaiming)")
+        if not args.no_ortho_init:  variants.append("RoLoRA (ortho init)")
+        if not args.no_ortho_reg:   variants.append("RoLoRA + ortho reg")
+        if not args.no_cross_lora:  variants.append("CrossLoRA")
         print(f"\nDevice          : {device}")
         print(f"Model           : {args.model}")
         print(f"Target modules  : {target_modules}")
         print(f"r={args.r}  alpha={args.alpha}  dropout={args.dropout}")
-        print(f"Effective batch : {args.batch_size} × {args.grad_accum} = {eff_batch}\n")
+        print(f"Effective batch : {args.batch_size} × {args.grad_accum} = {eff_batch}")
+        print(f"Variants        : {', '.join(variants)}\n")
 
         results = run_hf_benchmark(config, verbose=True)
 

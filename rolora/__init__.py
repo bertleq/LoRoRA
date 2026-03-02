@@ -20,6 +20,7 @@ Quick start (synthetic / test)
 """
 
 from .config import (
+    CrossLoRAConfig,
     HFTrainingConfig,
     LoRAConfig,
     QWEN25_ALL_MODULES,
@@ -28,7 +29,7 @@ from .config import (
     RoLoRAConfig,
     TrainingConfig,
 )
-from .layers import LoRALinear, RoLoRALinear
+from .layers import CrossLoRALinear, LoRALinear, RoLoRALinear
 from .losses import (
     compute_geometry_loss,
     decorrelation_reg,
@@ -41,6 +42,7 @@ from .load import load_adapter
 from .model import (
     adapter_summary,
     get_adapter_state_dict,
+    inject_cross_lora,
     inject_lora,
     inject_rolora,
     load_adapter_state_dict,
@@ -53,6 +55,7 @@ __all__ = [
     # Config
     "RoLoRAConfig",
     "LoRAConfig",
+    "CrossLoRAConfig",
     "TrainingConfig",
     "HFTrainingConfig",
     # Qwen 2.5 presets
@@ -62,9 +65,11 @@ __all__ = [
     # Layers
     "RoLoRALinear",
     "LoRALinear",
+    "CrossLoRALinear",
     # Injection & loading
     "inject_rolora",
     "inject_lora",
+    "inject_cross_lora",
     "merge_adapter_weights",
     "unmerge_adapter_weights",
     "load_adapter",

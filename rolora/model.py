@@ -18,8 +18,8 @@ from typing import Union
 import torch
 import torch.nn as nn
 
-from .config import LoRAConfig, RoLoRAConfig
-from .layers import LoRALinear, RoLoRALinear
+from .config import CrossLoRAConfig, LoRAConfig, RoLoRAConfig
+from .layers import CrossLoRALinear, LoRALinear, RoLoRALinear
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -111,6 +111,47 @@ def inject_rolora(model: nn.Module, config: RoLoRAConfig) -> nn.Module:
     # Step 3: bias mode
     _set_bias_trainable(model, config.bias)
 
+    return model
+
+
+def inject_cross_lora(model: nn.Module, config: CrossLoRAConfig) -> nn.Module:
+    """
+    Replace target nn.Linear modules with CrossLoRALinear in-place.
+
+    CrossLoRA forward:
+        output = W·x + s·A·σ(B·x/√r) + s²·(A·σ(B·x/√r) @ W) @ W^T
+
+    Same API as inject_rolora / inject_lora for easy comparison.
+    """
+    for param in model.parameters():
+        param.requires_grad_(False)
+
+    replaced = 0
+    for full_name, module in list(model.named_modules()):
+        if not isinstance(module, nn.Linear):
+            continue
+        if not _name_matches(full_name, config.target_modules):
+            continue
+
+        parent, attr = _get_parent_and_attr(model, full_name)
+        new_layer = CrossLoRALinear.from_linear(
+            module,
+            r=config.r,
+            init_s=config.init_s,
+            dropout=config.dropout,
+        )
+        setattr(parent, attr, new_layer)
+        replaced += 1
+
+    if replaced == 0:
+        import warnings
+        warnings.warn(
+            f"inject_cross_lora: no nn.Linear matched target_modules={config.target_modules}.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    _set_bias_trainable(model, config.bias)
     return model
 
 
@@ -230,8 +271,13 @@ def adapter_summary(model: nn.Module) -> str:
     lines = ["Adapter layer summary", "=" * 60]
     total_trainable = 0
     for name, module in model.named_modules():
-        if isinstance(module, (RoLoRALinear, LoRALinear)):
-            kind = "RoLoRA" if isinstance(module, RoLoRALinear) else "LoRA"
+        if isinstance(module, (RoLoRALinear, LoRALinear, CrossLoRALinear)):
+            if isinstance(module, RoLoRALinear):
+                kind = "RoLoRA"
+            elif isinstance(module, CrossLoRALinear):
+                kind = "CrossLoRA"
+            else:
+                kind = "LoRA"
             counts = module.parameter_count()
             total_trainable += counts["trainable"]
             lines.append(

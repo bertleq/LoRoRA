@@ -113,6 +113,42 @@ class RoLoRAConfig:
 
 
 @dataclass
+class CrossLoRAConfig:
+    """
+    Configuration for CrossLoRA.
+
+    Forward:
+        output = W·x + s·A·σ(B·x/√r) + s²·(A·σ(B·x/√r) @ W) @ W^T
+
+    s is a learnable scalar initialised to init_s.  The s² cross-term keeps
+    W-amplification negligible early in training and grows as s is learned.
+    """
+
+    r: int = 16
+    """Low-rank dimension."""
+
+    init_s: float = 0.01
+    """Initial value of the learnable scale s.  Keep small (0.001–0.1) so that
+    s² is negligible at the start and the cross-term activates gradually."""
+
+    dropout: float = 0.0
+
+    target_modules: List[str] = field(
+        default_factory=lambda: list(QWEN25_ATTN_MODULES)
+    )
+
+    bias: str = "none"
+
+    def __post_init__(self) -> None:
+        if self.r <= 0:
+            raise ValueError(f"r must be positive, got {self.r}")
+        if self.init_s <= 0:
+            raise ValueError(f"init_s must be positive, got {self.init_s}")
+        if self.bias not in ("none", "all", "lora_only"):
+            raise ValueError(f"bias must be 'none', 'all', or 'lora_only'")
+
+
+@dataclass
 class LoRAConfig:
     """Configuration for standard LoRA (W + alpha/r · B_lora @ A_lora)."""
 
