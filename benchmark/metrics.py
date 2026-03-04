@@ -20,7 +20,13 @@ from typing import Dict, List, Optional, Sequence
 import torch
 import torch.nn as nn
 
-from rolora.layers import LoRALinear, RoLoRALinear
+from rolora.layers import (
+    CrossLoRALinear,
+    GramLoRALinear,
+    LoRALinear,
+    NLLoRALinear,
+    RoLoRALinear,
+)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -105,12 +111,31 @@ def effective_rank(matrix: torch.Tensor, eps: float = 1e-5) -> float:
 
 @torch.no_grad()
 def adapter_effective_ranks(model: nn.Module) -> Dict[str, float]:
-    """Return effective rank of the delta W for every adapter layer."""
+    """Return effective rank of the (approximate) delta W for every adapter layer.
+
+    For LoRA the exact static ΔW is used.  For input-dependent adapters
+    (RoLoRA, NLLoRA, CrossLoRA, GramLoRA) a linear proxy is computed:
+        proxy = scaling * lora_B @ lora_A   (ignores nonlinearity / cross-term)
+    This gives a lower bound on the effective rank of the learned transformation.
+    """
     results = {}
     for name, module in model.named_modules():
-        if isinstance(module, (RoLoRALinear, LoRALinear)):
-            delta = module.get_delta_weight()          # (out, in)
+        if isinstance(module, LoRALinear):
+            delta = module.get_delta_weight()          # (out, in) — exact
             results[name] = effective_rank(delta)
+        elif isinstance(module, RoLoRALinear):
+            # lora_A: (in, r),  lora_B: (r, in) → proxy: W @ A @ B  (out, in)
+            proxy = module.scaling * (module.weight @ module.lora_A) @ module.lora_B
+            results[name] = effective_rank(proxy)
+        elif isinstance(module, (NLLoRALinear, CrossLoRALinear, GramLoRALinear)):
+            # lora_A: (r, in), lora_B: (out, r) → proxy: scaling * B @ A  (out, in)
+            scale = (
+                module.scale.item()
+                if hasattr(module, "scale")
+                else module.scaling
+            )
+            proxy = scale * (module.lora_B @ module.lora_A)
+            results[name] = effective_rank(proxy)
     return results
 
 

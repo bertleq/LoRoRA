@@ -1,20 +1,23 @@
 """
-Geometry regularisation losses for RoLoRA.
+Geometry regularisation losses for RoLoRA and hidden-state regularisers.
 
-These losses improve hidden-state geometry, which in turn reduces
-hallucinations caused by token representations becoming too similar.
+These losses improve weight-update geometry and hidden-state structure,
+reducing hallucinations and improving data efficiency.
 
 Design rationale
 ────────────────
 Hallucinations in language models are often correlated with collapsed
 hidden-state geometry: nearby tokens end up with nearly identical
-representations, causing the model to confuse them.  Four complementary
+representations, causing the model to confuse them.  Five complementary
 strategies address this:
 
-1. spectral_reg          — bounds the magnitude of the weight update
-2. orthogonal_reg        — keeps A's columns maximally distinct
-3. decorrelation_reg     — penalises redundant update directions (softer)
-4. token_separation_reg  — directly pushes apart token representations
+1. spectral_reg           — bounds the magnitude of the weight update
+2. orthogonal_reg         — keeps A's columns maximally distinct
+3. decorrelation_reg      — penalises redundant update directions (softer)
+4. token_separation_reg   — directly pushes apart token representations
+5. semantic_tube_reg(STP) — forces hidden-state trajectories to follow
+                            locally-linear geodesics on the semantic manifold
+                            (arXiv:2602.22617 "Semantic Tube Prediction")
 
 All losses return a scalar tensor with gradient.
 """
@@ -183,6 +186,73 @@ def representation_entropy_reg(
     return weight * entropy_loss
 
 
+def semantic_tube_reg(
+    hidden_states: torch.Tensor,
+    weight: float = 1.0,
+    num_triplets: int = 8,
+) -> torch.Tensor:
+    """
+    Semantic Tube Prediction (STP) regulariser.
+
+    From "Semantic Tube Prediction: Beating LLM Data Efficiency with JEPA"
+    (arXiv:2602.22617).
+
+    Geodesic hypothesis: token sequences trace locally-linear geodesics on the
+    semantic manifold.  The STP loss penalises deviations from this linearity:
+
+        ℒ_STP = 1 − cos(h_t − h_r, h_r − h_s)
+
+    for random triplets (s, r, t) with s < r < t.  When the trajectory is
+    a straight line (geodesic), the two successive-step direction vectors are
+    parallel and cos → 1 → loss → 0.
+
+    Empirically, minimising ℒ_STP improves signal-to-noise ratio in the
+    hidden space and allows matching baseline accuracy with up to 16× less
+    training data.
+
+    Args
+    ----
+    hidden_states : (batch, seq_len, hidden_dim)
+    weight        : loss coefficient λ (scales the whole term).
+    num_triplets  : number of random triplets sampled per training step.
+
+    Returns a scalar loss tensor.
+    """
+    B, S, D = hidden_states.shape
+    if S < 3:
+        return hidden_states.new_zeros(())
+
+    # Sample num_triplets random ordered triplets (s, r, t)
+    # Shape: (num_triplets, 3) sorted along dim=1
+    idx = torch.randint(0, S, (num_triplets, 3), device=hidden_states.device)
+    idx, _ = idx.sort(dim=1)          # ensure s <= r <= t
+
+    # Filter out degenerate triplets (s == r or r == t)
+    valid = (idx[:, 0] < idx[:, 1]) & (idx[:, 1] < idx[:, 2])
+    idx = idx[valid]                  # (K, 3)
+
+    if idx.numel() == 0:
+        return hidden_states.new_zeros(())
+
+    s_idx = idx[:, 0]   # (K,)
+    r_idx = idx[:, 1]
+    t_idx = idx[:, 2]
+
+    # h_s, h_r, h_t: (K, B, D) — gather along sequence dimension
+    h_s = hidden_states[:, s_idx, :].permute(1, 0, 2)   # (K, B, D)
+    h_r = hidden_states[:, r_idx, :].permute(1, 0, 2)
+    h_t = hidden_states[:, t_idx, :].permute(1, 0, 2)
+
+    # Direction vectors for successive steps
+    d1 = h_r - h_s   # s → r
+    d2 = h_t - h_r   # r → t
+
+    # Cosine similarity along the hidden-dim axis
+    cos = F.cosine_similarity(d1, d2, dim=-1)   # (K, B)
+
+    return weight * (1.0 - cos).mean()
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Convenience: collect all active losses from a model
 # ─────────────────────────────────────────────────────────────────────────────
@@ -220,5 +290,8 @@ def compute_geometry_loss(
 
     if hidden_states is not None and rolora_config.use_token_sep_reg:
         total = total + token_separation_reg(hidden_states, rolora_config.token_sep_reg_weight)
+
+    if hidden_states is not None and rolora_config.use_stp_reg:
+        total = total + semantic_tube_reg(hidden_states, rolora_config.stp_reg_weight)
 
     return total.squeeze()

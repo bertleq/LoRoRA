@@ -21,20 +21,23 @@ Quick start (synthetic / test)
 
 from .config import (
     CrossLoRAConfig,
+    GramLoRAConfig,
     HFTrainingConfig,
     LoRAConfig,
+    NLLoRAConfig,
     QWEN25_ALL_MODULES,
     QWEN25_ATTN_MODULES,
     QWEN25_TARGET_MODULES,
     RoLoRAConfig,
     TrainingConfig,
 )
-from .layers import CrossLoRALinear, LoRALinear, RoLoRALinear
+from .layers import CrossLoRALinear, GramLoRALinear, LoRALinear, NLLoRALinear, RoLoRALinear
 from .losses import (
     compute_geometry_loss,
     decorrelation_reg,
     orthogonal_reg,
     representation_entropy_reg,
+    semantic_tube_reg,
     spectral_reg,
     token_separation_reg,
 )
@@ -43,7 +46,9 @@ from .model import (
     adapter_summary,
     get_adapter_state_dict,
     inject_cross_lora,
+    inject_gram_lora,
     inject_lora,
+    inject_nl_lora,
     inject_rolora,
     load_adapter_state_dict,
     merge_adapter_weights,
@@ -55,7 +60,9 @@ __all__ = [
     # Config
     "RoLoRAConfig",
     "LoRAConfig",
+    "NLLoRAConfig",
     "CrossLoRAConfig",
+    "GramLoRAConfig",
     "TrainingConfig",
     "HFTrainingConfig",
     # Qwen 2.5 presets
@@ -65,11 +72,15 @@ __all__ = [
     # Layers
     "RoLoRALinear",
     "LoRALinear",
+    "NLLoRALinear",
     "CrossLoRALinear",
+    "GramLoRALinear",
     # Injection & loading
     "inject_rolora",
     "inject_lora",
+    "inject_nl_lora",
     "inject_cross_lora",
+    "inject_gram_lora",
     "merge_adapter_weights",
     "unmerge_adapter_weights",
     "load_adapter",
@@ -84,5 +95,6 @@ __all__ = [
     "decorrelation_reg",
     "token_separation_reg",
     "representation_entropy_reg",
+    "semantic_tube_reg",
     "compute_geometry_loss",
 ]

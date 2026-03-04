@@ -21,9 +21,11 @@ Run on a GPU cluster:
         --alpha        32
 
 Adapter types (--adapter):
-  rolora      RoLoRA  W(I + α/r · A @ tanh(B))          [default]
-  lora        LoRA    W + α/r · B_lora @ A_lora
-  cross_lora  CrossLoRA  W·x + s·A·σ(B·x/√r) + s²·W·W^T·A·σ(B·x/√r)
+  rolora      RoLoRA    W·x + s·W@A·tanh(B·x/√r)                        [default]
+  lora        LoRA      (W + α/r·B@A)·x
+  nl_lora     NLLoRA    W·x + (α/r)·B·tanh(A·x/√r)
+  cross_lora  CrossLoRA W·x + s·B·tanh(A·x/√r) + s²·W·W^T·adapter
+  gram_lora   GramLoRA  W·x + s·B·(A·x/√r) + s²·W·W^T·adapter   (linear CrossLoRA)
 
 The adapter weights (~50 MB for r=16) are saved to --output-dir.
 To merge them into the base model for deployment, pass --merge at the end.
@@ -40,14 +42,18 @@ import torch
 
 from rolora import (
     CrossLoRAConfig,
+    GramLoRAConfig,
     HFTrainingConfig,
     LoRAConfig,
+    NLLoRAConfig,
     QWEN25_ATTN_MODULES,
     QWEN25_ALL_MODULES,
     RoLoRAConfig,
     adapter_summary,
     inject_cross_lora,
+    inject_gram_lora,
     inject_lora,
+    inject_nl_lora,
     inject_rolora,
     merge_adapter_weights,
     print_trainable_params,
@@ -86,8 +92,8 @@ def parse_args():
 
     # Adapter
     p.add_argument("--adapter",      default="rolora",
-                   choices=["rolora", "lora", "cross_lora"],
-                   help="Adapter type: rolora | lora | cross_lora")
+                   choices=["rolora", "lora", "nl_lora", "cross_lora", "gram_lora"],
+                   help="Adapter type: rolora | lora | nl_lora | cross_lora | gram_lora")
     p.add_argument("--r",            type=int,   default=16)
     p.add_argument("--alpha",        type=float, default=32.0)
     p.add_argument("--dropout",      type=float, default=0.05)
@@ -190,7 +196,17 @@ def main():
         print(f"\nInjecting LoRA (r={args.r}, alpha={args.alpha}) …")
         inject_lora(model, lora_config)
 
-    else:  # cross_lora
+    elif args.adapter == "nl_lora":
+        nl_lora_config = NLLoRAConfig(
+            r=args.r,
+            alpha=args.alpha,
+            dropout=args.dropout,
+            target_modules=target_modules,
+        )
+        print(f"\nInjecting NLLoRA (r={args.r}, alpha={args.alpha}) …")
+        inject_nl_lora(model, nl_lora_config)
+
+    elif args.adapter == "cross_lora":
         cross_lora_config = CrossLoRAConfig(
             r=args.r,
             init_s=args.cross_lora_init_s,
@@ -199,6 +215,16 @@ def main():
         )
         print(f"\nInjecting CrossLoRA (r={args.r}, init_s={args.cross_lora_init_s}) …")
         inject_cross_lora(model, cross_lora_config)
+
+    else:  # gram_lora
+        gram_lora_config = GramLoRAConfig(
+            r=args.r,
+            init_s=args.cross_lora_init_s,
+            dropout=args.dropout,
+            target_modules=target_modules,
+        )
+        print(f"\nInjecting GramLoRA (r={args.r}, init_s={args.cross_lora_init_s}) …")
+        inject_gram_lora(model, gram_lora_config)
 
     print_trainable_params(model)
     print("\n" + adapter_summary(model))
@@ -276,7 +302,7 @@ def main():
         print(f"Final val loss : {final_loss:.4f}")
         print(f"Final ppl      : {final_ppl:.2f}")
 
-    if args.adapter == "rolora" and history.tanh_saturation:
+    if args.adapter in ("rolora",) and history.tanh_saturation:
         sat = history.tanh_saturation[-1]
         print(f"Tanh saturation: {sat:.2%}", end="")
         if sat > 0.3:
@@ -285,8 +311,8 @@ def main():
 
     # ── 8. Merge (optional) ───────────────────────────────────────────────
     if args.merge:
-        if args.adapter == "cross_lora":
-            print("\n⚠  --merge is not supported for CrossLoRA (σ is input-dependent).  Skipping.")
+        if args.adapter in ("cross_lora", "nl_lora", "gram_lora", "rolora"):
+            print(f"\n⚠  --merge is not supported for {args.adapter} (input-dependent forward).  Skipping.")
         else:
             print("\nMerging adapter weights into base model …")
             merge_adapter_weights(model)

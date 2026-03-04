@@ -43,15 +43,23 @@ from torch.utils.data import DataLoader
 
 from rolora.config import (
     CrossLoRAConfig,
+    GramLoRAConfig,
     HFTrainingConfig,
     LoRAConfig,
+    NLLoRAConfig,
     QWEN25_ATTN_MODULES,
     QWEN25_ALL_MODULES,
     RoLoRAConfig,
     TrainingConfig,
 )
-from rolora.layers import CrossLoRALinear, LoRALinear, RoLoRALinear
-from rolora.model import inject_cross_lora, inject_lora, inject_rolora
+from rolora.layers import CrossLoRALinear, GramLoRALinear, LoRALinear, NLLoRALinear, RoLoRALinear
+from rolora.model import (
+    inject_cross_lora,
+    inject_gram_lora,
+    inject_lora,
+    inject_nl_lora,
+    inject_rolora,
+)
 from training.trainer import Trainer
 from training.dataset import make_lm_dataloaders, make_hf_dataloaders
 from .metrics import compute_all_metrics, representation_isotropy, representation_spread
@@ -197,6 +205,8 @@ class BenchmarkConfig:
     include_rolora_orthogonal_init: bool = True
     include_rolora_skew_symmetric:  bool = False
     include_cross_lora:             bool = True
+    include_nl_lora:                bool = True
+    include_gram_lora:              bool = True
 
 
 class BenchmarkResults:
@@ -321,10 +331,39 @@ class BenchmarkResults:
             plt.show()
 
 
+def _save_adapter_marker(path: str, kind: str, adapter_cfg) -> None:
+    """Save a small JSON marker so load.py can detect the adapter type."""
+    from dataclasses import asdict
+    import json
+
+    if kind == "nl_lora":
+        marker_path = os.path.join(path, "nlora_config.json")
+        with open(marker_path, "w") as f:
+            json.dump(asdict(adapter_cfg), f, indent=2)
+    elif kind == "gram_lora":
+        marker_path = os.path.join(path, "gram_lora_config.json")
+        with open(marker_path, "w") as f:
+            json.dump(asdict(adapter_cfg), f, indent=2)
+    # rolora_config.json is written by Trainer.save_adapter(); cross_lora and lora
+    # are detected from weight keys — no extra file needed.
+
+
 def _make_cross_lora_cfg(cfg: BenchmarkConfig) -> CrossLoRAConfig:
     return CrossLoRAConfig(
         r=cfg.r,
         init_s=cfg.alpha / cfg.r,   # alpha/r mirrors LoRA's effective scale
+        target_modules=cfg.target_modules,
+    )
+
+
+def _make_nl_lora_cfg(cfg: BenchmarkConfig) -> NLLoRAConfig:
+    return NLLoRAConfig(r=cfg.r, alpha=cfg.alpha, target_modules=cfg.target_modules)
+
+
+def _make_gram_lora_cfg(cfg: BenchmarkConfig) -> GramLoRAConfig:
+    return GramLoRAConfig(
+        r=cfg.r,
+        init_s=cfg.alpha / cfg.r,
         target_modules=cfg.target_modules,
     )
 
@@ -431,6 +470,10 @@ def run_benchmark(
         methods.append(("RoLoRA (skew-sym)", "rolora", _make_rolora_cfg(config, skew_symmetric=True)))
     if config.include_cross_lora:
         methods.append(("CrossLoRA", "cross_lora", _make_cross_lora_cfg(config)))
+    if config.include_nl_lora:
+        methods.append(("NLLoRA", "nl_lora", _make_nl_lora_cfg(config)))
+    if config.include_gram_lora:
+        methods.append(("GramLoRA", "gram_lora", _make_gram_lora_cfg(config)))
 
     for name, kind, adapter_cfg in methods:
         if verbose:
@@ -442,6 +485,12 @@ def run_benchmark(
             rolora_cfg_trainer = adapter_cfg
         elif kind == "cross_lora":
             inject_cross_lora(model, adapter_cfg)
+            rolora_cfg_trainer = None
+        elif kind == "nl_lora":
+            inject_nl_lora(model, adapter_cfg)
+            rolora_cfg_trainer = None
+        elif kind == "gram_lora":
+            inject_gram_lora(model, adapter_cfg)
             rolora_cfg_trainer = None
         else:
             inject_lora(model, adapter_cfg)
@@ -573,9 +622,11 @@ class HFBenchmarkConfig:
     include_rolora_orthogonal: bool = True
     include_rolora_ortho_reg:  bool = True
     include_cross_lora:        bool = True
+    include_nl_lora:           bool = True
+    include_gram_lora:         bool = True
 
     cross_lora_init_s: float = 0.01
-    """Initial value of the learnable scale s for CrossLoRA."""
+    """Initial value of the learnable scale s for CrossLoRA and GramLoRA."""
 
     seed: int = 42
 
@@ -668,6 +719,16 @@ def _make_hf_cross_lora_cfg(cfg: HFBenchmarkConfig) -> CrossLoRAConfig:
         dropout=cfg.dropout,
         target_modules=cfg.target_modules,
     )
+
+
+def _make_hf_nl_lora_cfg(cfg: HFBenchmarkConfig) -> NLLoRAConfig:
+    return NLLoRAConfig(r=cfg.r, alpha=cfg.alpha, dropout=cfg.dropout,
+                        target_modules=cfg.target_modules)
+
+
+def _make_hf_gram_lora_cfg(cfg: HFBenchmarkConfig) -> GramLoRAConfig:
+    return GramLoRAConfig(r=cfg.r, init_s=cfg.cross_lora_init_s, dropout=cfg.dropout,
+                          target_modules=cfg.target_modules)
 
 
 def _make_hf_rolora_cfg(cfg: HFBenchmarkConfig, **overrides) -> RoLoRAConfig:
@@ -826,6 +887,10 @@ def run_hf_benchmark(
 
     if config.include_cross_lora:
         methods.append(("CrossLoRA", "cross_lora", _make_hf_cross_lora_cfg(config)))
+    if config.include_nl_lora:
+        methods.append(("NLLoRA", "nl_lora", _make_hf_nl_lora_cfg(config)))
+    if config.include_gram_lora:
+        methods.append(("GramLoRA", "gram_lora", _make_hf_gram_lora_cfg(config)))
 
     # ── Measure baseline ──────────────────────────────────────────────────
     if verbose:
@@ -857,6 +922,12 @@ def run_hf_benchmark(
             rolora_cfg_trainer = adapter_cfg
         elif method_type == "cross_lora":
             inject_cross_lora(model, adapter_cfg)
+            rolora_cfg_trainer = None
+        elif method_type == "nl_lora":
+            inject_nl_lora(model, adapter_cfg)
+            rolora_cfg_trainer = None
+        elif method_type == "gram_lora":
+            inject_gram_lora(model, adapter_cfg)
             rolora_cfg_trainer = None
         else:
             inject_lora(model, adapter_cfg)
@@ -900,9 +971,10 @@ def run_hf_benchmark(
                 min(all_metrics["final_eval_loss"], 20.0)
             )
 
-        # Save adapter checkpoint
+        # Save adapter checkpoint + adapter-type marker config
         trainer.save_adapter(run_output_dir)
         trainer.save_history(run_output_dir)
+        _save_adapter_marker(run_output_dir, method_type, adapter_cfg)
 
         results.add_run(
             name=method_name,

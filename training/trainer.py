@@ -258,7 +258,7 @@ class Trainer:
         """
         needs_hs = (
             self.rolora_config is not None
-            and self.rolora_config.use_token_sep_reg
+            and (self.rolora_config.use_token_sep_reg or self.rolora_config.use_stp_reg)
         )
         if needs_hs:
             try:

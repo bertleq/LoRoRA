@@ -92,6 +92,13 @@ class RoLoRAConfig:
     """Penalise high pairwise cosine similarity between token hidden states.
     Helps reduce hallucinations caused by token confusion."""
 
+    use_stp_reg: bool = False
+    stp_reg_weight: float = 1.0
+    """Semantic Tube Prediction regulariser (STP, arXiv:2602.22617).
+    Penalises 1 − cos(h_t − h_r, h_r − h_s) for random triplets s < r < t,
+    forcing hidden-state trajectories to lie on locally-linear geodesics.
+    Reduces trajectory collisions and improves data efficiency."""
+
     # ── Initialisation ──────────────────────────────────────────────────────
     init_lora_A: str = "kaiming"
     """How to initialise A: 'kaiming' | 'orthogonal' | 'gaussian'."""
@@ -149,8 +156,59 @@ class CrossLoRAConfig:
 
 
 @dataclass
+class GramLoRAConfig:
+    """Configuration for GramLoRA: CrossLoRA without nonlinearity.
+
+    Forward: W·x + s·lora_B·(lora_A·x/√r) + s²·(adapter @ W)@W^T
+
+    Equivalent to LoRA (scaled by s/√r) plus a Gram-matrix-amplified cross-term
+    that routes the update through W's learned feature directions.
+    Same hyperparameters as CrossLoRAConfig.
+    """
+
+    r: int = 16
+    init_s: float = 0.01
+    dropout: float = 0.0
+    target_modules: List[str] = field(
+        default_factory=lambda: list(QWEN25_ATTN_MODULES)
+    )
+    bias: str = "none"
+
+    def __post_init__(self) -> None:
+        if self.r <= 0:
+            raise ValueError(f"r must be positive, got {self.r}")
+        if self.init_s <= 0:
+            raise ValueError(f"init_s must be positive, got {self.init_s}")
+        if self.bias not in ("none", "all", "lora_only"):
+            raise ValueError(f"bias must be 'none', 'all', or 'lora_only'")
+
+
+@dataclass
 class LoRAConfig:
     """Configuration for standard LoRA (W + alpha/r · B_lora @ A_lora)."""
+
+    r: int = 4
+    alpha: float = 1.0
+    dropout: float = 0.0
+    target_modules: List[str] = field(
+        default_factory=lambda: list(QWEN25_ATTN_MODULES)
+    )
+    bias: str = "none"
+
+    def __post_init__(self) -> None:
+        if self.r <= 0:
+            raise ValueError(f"r must be positive, got {self.r}")
+        if self.alpha <= 0:
+            raise ValueError(f"alpha must be positive, got {self.alpha}")
+
+
+@dataclass
+class NLLoRAConfig:
+    """Configuration for NLLoRA: W·x + (α/r)·lora_B·tanh(lora_A·x/√r).
+
+    Same hyperparameters as LoRAConfig but with a tanh nonlinearity between
+    the two low-rank matrices, making the update a nonlinear function of x.
+    """
 
     r: int = 4
     alpha: float = 1.0

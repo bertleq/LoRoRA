@@ -17,10 +17,12 @@ Two modes:
 
 Variants compared (HF mode):
   - LoRA (baseline)
-  - RoLoRA with Kaiming init
+  - RoLoRA with Kaiming init      (W·x + s·W@A·tanh(B·x/√r))
   - RoLoRA with orthogonal init
   - RoLoRA + orthogonality regularisation
-  - CrossLoRA (W·x + s·A·σ(B·x/√r) + s²·W·W^T·A·σ(B·x/√r))
+  - CrossLoRA                     (W·x + s·B·tanh(A·x/√r) + s²·W·W^T·adapter)
+  - NLLoRA                        (W·x + (α/r)·B·tanh(A·x/√r))
+  - GramLoRA                      (W·x + s·B·(A·x/√r) + s²·W·W^T·adapter)
 
 Metrics reported:
   - Convergence AUC (area under loss curve, lower = better)
@@ -123,8 +125,10 @@ def parse_args():
     p.add_argument("--no-ortho-init",  action="store_true", help="Skip RoLoRA orthogonal-init variant")
     p.add_argument("--no-ortho-reg",   action="store_true", help="Skip RoLoRA + ortho-reg variant")
     p.add_argument("--no-cross-lora",  action="store_true", help="Skip CrossLoRA variant")
+    p.add_argument("--no-nl-lora",     action="store_true", help="Skip NLLoRA variant")
+    p.add_argument("--no-gram-lora",   action="store_true", help="Skip GramLoRA variant")
     p.add_argument("--cross-lora-init-s", type=float, default=0.01,
-                   help="Initial value of the learnable scale s for CrossLoRA")
+                   help="Initial value of the learnable scale s for CrossLoRA and GramLoRA")
 
     # ── Output ────────────────────────────────────────────────────────────
     p.add_argument("--plot",      action="store_true", help="Show matplotlib comparison plot")
@@ -225,6 +229,8 @@ def main():
             include_rolora_orthogonal_init=not args.no_ortho_init,
             include_rolora_skew_symmetric=False,
             include_cross_lora=not args.no_cross_lora,
+            include_nl_lora=not args.no_nl_lora,
+            include_gram_lora=not args.no_gram_lora,
         )
         results = run_benchmark(config, verbose=True)
 
@@ -292,6 +298,8 @@ def main():
             include_rolora_orthogonal=not args.no_ortho_init,
             include_rolora_ortho_reg=not args.no_ortho_reg,
             include_cross_lora=not args.no_cross_lora,
+            include_nl_lora=not args.no_nl_lora,
+            include_gram_lora=not args.no_gram_lora,
             cross_lora_init_s=args.cross_lora_init_s,
         )
 
@@ -302,6 +310,8 @@ def main():
         if not args.no_ortho_init:  variants.append("RoLoRA (ortho init)")
         if not args.no_ortho_reg:   variants.append("RoLoRA + ortho reg")
         if not args.no_cross_lora:  variants.append("CrossLoRA")
+        if not args.no_nl_lora:     variants.append("NLLoRA")
+        if not args.no_gram_lora:   variants.append("GramLoRA")
         print(f"\nDevice          : {device}")
         print(f"Model           : {args.model}")
         print(f"Target modules  : {target_modules}")

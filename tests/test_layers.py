@@ -116,7 +116,9 @@ class TestRoLoRAForward:
         assert out.shape == (4, 8, OUT)
 
     def test_forward_matches_formula_after_update(self):
-        """After a B update, verify: output = W·x + s·(W@A)·(tanh(B)·x)."""
+        """After a B update, verify the new input-dependent formula:
+        output = W·x + s·(W@A)·tanh(B·x/√r)"""
+        import math
         torch.manual_seed(1)
         rolora = make_rolora(alpha=float(R))  # scaling = 1.0
 
@@ -126,12 +128,12 @@ class TestRoLoRAForward:
         x = torch.randn(BATCH, IN)
 
         with torch.no_grad():
+            # New formula: tanh applied to the projected input, not the static B
+            mid = torch.tanh(F.linear(x, rolora.lora_B) / math.sqrt(R))  # (batch, r)
+            wa  = rolora.weight @ rolora.lora_A                            # (out, r)
             expected = (
                 F.linear(x, rolora.weight, rolora.bias)
-                + rolora.scaling * F.linear(
-                    F.linear(x, torch.tanh(rolora.lora_B)),
-                    rolora.weight @ rolora.lora_A,
-                )
+                + rolora.scaling * F.linear(mid, wa)
             )
             actual = rolora(x)
 
@@ -139,22 +141,18 @@ class TestRoLoRAForward:
             f"Forward pass doesn't match formula. Max diff: {(actual - expected).abs().max()}"
         )
 
-    def test_merged_equals_unmerged(self):
-        """Merged and unmerged forward should give the same result."""
-        torch.manual_seed(2)
+    def test_merge_emits_warning(self):
+        """merge_weights() should emit a UserWarning and leave the weight unchanged."""
+        import warnings
         rolora = make_rolora()
-        with torch.no_grad():
-            nn.init.normal_(rolora.lora_B, std=0.5)
-
-        x = torch.randn(BATCH, IN)
-        with torch.no_grad():
-            out_unmerged = rolora(x).clone()
+        w_before = rolora.weight.data.clone()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             rolora.merge_weights()
-            out_merged = rolora(x)
-
-        assert torch.allclose(out_merged, out_unmerged, atol=1e-5), (
-            f"Merged ≠ unmerged. Max diff: {(out_merged - out_unmerged).abs().max()}"
-        )
+        assert any(issubclass(w.category, UserWarning) for w in caught), \
+            "merge_weights() should emit a UserWarning"
+        assert torch.allclose(rolora.weight.data, w_before), \
+            "merge_weights() should NOT change the weight"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -163,32 +161,37 @@ class TestRoLoRAForward:
 
 class TestRoLoRAMerge:
     def test_merge_is_idempotent(self):
+        """Two merge_weights() calls both emit warnings; weight stays unchanged."""
+        import warnings
         rolora = make_rolora()
         w_before = rolora.weight.data.clone()
-        rolora.merge_weights()
-        w_after_first = rolora.weight.data.clone()
-        rolora.merge_weights()              # second call should be no-op
-        assert torch.allclose(rolora.weight.data, w_after_first)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            rolora.merge_weights()
+            rolora.merge_weights()
+        n_warnings = sum(1 for w in caught if issubclass(w.category, UserWarning))
+        assert n_warnings >= 2, "Each merge_weights() call should emit a UserWarning"
+        assert torch.allclose(rolora.weight.data, w_before), \
+            "merge_weights() must never modify the weight"
 
     def test_unmerge_restores_original(self):
-        torch.manual_seed(3)
+        """unmerge_weights() is a silent no-op; weight unchanged after merge+unmerge."""
+        import warnings
+        rolora = make_rolora()
+        w_original = rolora.weight.data.clone()
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            rolora.merge_weights()
+        rolora.unmerge_weights()
+        assert torch.allclose(rolora.weight.data, w_original), \
+            "Weight should be unchanged after merge+unmerge (both are no-ops)"
+
+    def test_update_norm_nonzero_after_B_update(self):
+        """update_norm() returns a positive value when lora_B is non-zero."""
         rolora = make_rolora()
         with torch.no_grad():
             nn.init.normal_(rolora.lora_B, std=0.3)
-
-        w_original = rolora.weight.data.clone()
-        rolora.merge_weights()
-        rolora.unmerge_weights()
-
-        # fp32 precision: (W + ΔW) − ΔW ≈ W up to rounding error ~1e-5
-        assert torch.allclose(rolora.weight.data, w_original, atol=1e-4), (
-            "Unmerge should restore the original weight (within fp32 rounding)."
-        )
-
-    def test_delta_weight_shape(self):
-        rolora = make_rolora()
-        delta = rolora.get_delta_weight()
-        assert delta.shape == (OUT, IN)
+        assert rolora.update_norm() > 0.0
 
 
 # ─────────────────────────────────────────────────────────────────────────────

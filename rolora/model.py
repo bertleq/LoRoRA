@@ -18,8 +18,8 @@ from typing import Union
 import torch
 import torch.nn as nn
 
-from .config import CrossLoRAConfig, LoRAConfig, RoLoRAConfig
-from .layers import CrossLoRALinear, LoRALinear, RoLoRALinear
+from .config import CrossLoRAConfig, GramLoRAConfig, LoRAConfig, NLLoRAConfig, RoLoRAConfig
+from .layers import CrossLoRALinear, GramLoRALinear, LoRALinear, NLLoRALinear, RoLoRALinear
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -40,6 +40,9 @@ def _name_matches(module_name: str, target_modules) -> bool:
     return any(target in module_name for target in target_modules)
 
 
+_ADAPTER_TYPES = (RoLoRALinear, LoRALinear, NLLoRALinear, CrossLoRALinear, GramLoRALinear)
+
+
 def _set_bias_trainable(model: nn.Module, bias_mode: str) -> None:
     """Unfreeze biases according to mode: 'none' | 'all' | 'lora_only'."""
     if bias_mode == "none":
@@ -48,7 +51,7 @@ def _set_bias_trainable(model: nn.Module, bias_mode: str) -> None:
         if "bias" not in name:
             continue
         is_lora_bias = any(
-            isinstance(m, (RoLoRALinear, LoRALinear))
+            isinstance(m, _ADAPTER_TYPES)
             for m in model.modules()
             if hasattr(m, "bias") and m.bias is param
         )
@@ -193,14 +196,94 @@ def inject_lora(model: nn.Module, config: LoRAConfig) -> nn.Module:
     return model
 
 
+def inject_nl_lora(model: nn.Module, config: NLLoRAConfig) -> nn.Module:
+    """
+    Replace target nn.Linear modules with NLLoRALinear in-place.
+
+    NLLoRA = LoRA with tanh nonlinearity: W·x + (α/r)·B·tanh(A·x/√r).
+    """
+    for param in model.parameters():
+        param.requires_grad_(False)
+
+    replaced = 0
+    for full_name, module in list(model.named_modules()):
+        if not isinstance(module, nn.Linear):
+            continue
+        if not _name_matches(full_name, config.target_modules):
+            continue
+
+        parent, attr = _get_parent_and_attr(model, full_name)
+        new_layer = NLLoRALinear.from_linear(
+            module,
+            r=config.r,
+            alpha=config.alpha,
+            dropout=config.dropout,
+        )
+        setattr(parent, attr, new_layer)
+        replaced += 1
+
+    if replaced == 0:
+        import warnings
+        warnings.warn(
+            f"inject_nl_lora: no nn.Linear matched target_modules={config.target_modules}.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    _set_bias_trainable(model, config.bias)
+    return model
+
+
+def inject_gram_lora(model: nn.Module, config: GramLoRAConfig) -> nn.Module:
+    """
+    Replace target nn.Linear modules with GramLoRALinear in-place.
+
+    GramLoRA = CrossLoRA without nonlinearity: W·x + s·B·(A·x/√r) + s²·W·W^T·adapter.
+    """
+    for param in model.parameters():
+        param.requires_grad_(False)
+
+    replaced = 0
+    for full_name, module in list(model.named_modules()):
+        if not isinstance(module, nn.Linear):
+            continue
+        if not _name_matches(full_name, config.target_modules):
+            continue
+
+        parent, attr = _get_parent_and_attr(model, full_name)
+        new_layer = GramLoRALinear.from_linear(
+            module,
+            r=config.r,
+            init_s=config.init_s,
+            dropout=config.dropout,
+        )
+        setattr(parent, attr, new_layer)
+        replaced += 1
+
+    if replaced == 0:
+        import warnings
+        warnings.warn(
+            f"inject_gram_lora: no nn.Linear matched target_modules={config.target_modules}.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    _set_bias_trainable(model, config.bias)
+    return model
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Merge / unmerge helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
 def merge_adapter_weights(model: nn.Module) -> nn.Module:
-    """Merge all LoRA / RoLoRA adapters into their base weights (for inference)."""
+    """Merge adapter weights into base weights (for inference).
+
+    Only LoRALinear supports merging; all other adapter types will emit a warning
+    and skip.
+    """
     for module in model.modules():
-        if isinstance(module, (RoLoRALinear, LoRALinear)):
+        if isinstance(module, _ADAPTER_TYPES):
             module.merge_weights()
     return model
 
@@ -208,7 +291,7 @@ def merge_adapter_weights(model: nn.Module) -> nn.Module:
 def unmerge_adapter_weights(model: nn.Module) -> nn.Module:
     """Unmerge all adapters (restores separate base + adapter weights)."""
     for module in model.modules():
-        if isinstance(module, (RoLoRALinear, LoRALinear)):
+        if isinstance(module, _ADAPTER_TYPES):
             module.unmerge_weights()
     return model
 
@@ -268,23 +351,26 @@ def adapter_summary(model: nn.Module) -> str:
     """
     Return a human-readable summary of all adapter layers.
     """
+    _kind_map = {
+        RoLoRALinear:   "RoLoRA",
+        LoRALinear:     "LoRA",
+        NLLoRALinear:   "NLLoRA",
+        CrossLoRALinear:"CrossLoRA",
+        GramLoRALinear: "GramLoRA",
+    }
     lines = ["Adapter layer summary", "=" * 60]
     total_trainable = 0
     for name, module in model.named_modules():
-        if isinstance(module, (RoLoRALinear, LoRALinear, CrossLoRALinear)):
-            if isinstance(module, RoLoRALinear):
-                kind = "RoLoRA"
-            elif isinstance(module, CrossLoRALinear):
-                kind = "CrossLoRA"
-            else:
-                kind = "LoRA"
-            counts = module.parameter_count()
-            total_trainable += counts["trainable"]
-            lines.append(
-                f"  [{kind}] {name:<40}  "
-                f"trainable={counts['trainable']:>7,}  "
-                f"frozen={counts['frozen']:>10,}"
-            )
+        kind = _kind_map.get(type(module))
+        if kind is None:
+            continue
+        counts = module.parameter_count()
+        total_trainable += counts["trainable"]
+        lines.append(
+            f"  [{kind}] {name:<40}  "
+            f"trainable={counts['trainable']:>7,}  "
+            f"frozen={counts['frozen']:>10,}"
+        )
     lines.append("=" * 60)
     lines.append(f"  Total trainable adapter params: {total_trainable:,}")
     return "\n".join(lines)

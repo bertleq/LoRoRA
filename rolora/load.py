@@ -42,10 +42,12 @@ from typing import Union
 import torch
 import torch.nn as nn
 
-from .config import CrossLoRAConfig, LoRAConfig, RoLoRAConfig
+from .config import CrossLoRAConfig, GramLoRAConfig, LoRAConfig, NLLoRAConfig, RoLoRAConfig
 from .model import (
     inject_cross_lora,
+    inject_gram_lora,
     inject_lora,
+    inject_nl_lora,
     inject_rolora,
     load_adapter_state_dict,
     merge_adapter_weights,
@@ -61,13 +63,19 @@ def _detect_adapter_type(checkpoint_dir: str, state_dict: dict) -> str:
     """
     Detect the adapter type from the checkpoint directory and weight keys.
 
-    Priority:
-      1. rolora_config.json present  →  "rolora"
-      2. any key ends with ".scale"  →  "cross_lora"  (CrossLoRA learnable scalar)
-      3. otherwise                   →  "lora"
+    Priority (checked in order):
+      1. rolora_config.json    →  "rolora"
+      2. nlora_config.json     →  "nl_lora"
+      3. gram_lora_config.json →  "gram_lora"
+      4. any key ends ".scale" →  "cross_lora"  (CrossLoRA learnable scalar)
+      5. otherwise             →  "lora"
     """
     if os.path.isfile(os.path.join(checkpoint_dir, "rolora_config.json")):
         return "rolora"
+    if os.path.isfile(os.path.join(checkpoint_dir, "nlora_config.json")):
+        return "nl_lora"
+    if os.path.isfile(os.path.join(checkpoint_dir, "gram_lora_config.json")):
+        return "gram_lora"
     if any(k.endswith(".scale") for k in state_dict):
         return "cross_lora"
     return "lora"
@@ -92,6 +100,43 @@ def _build_lora_config(weights: dict, training_cfg: dict) -> LoRAConfig:
 
     alpha = training_cfg.get("alpha", float(r))
     return LoRAConfig(r=r, alpha=alpha, target_modules=target_modules)
+
+
+def _build_nl_lora_config(weights: dict, cfg: dict) -> NLLoRAConfig:
+    """Infer NLLoRAConfig from nlora_config.json and weight keys."""
+    known = set(NLLoRAConfig.__dataclass_fields__)
+    if cfg:
+        return NLLoRAConfig(**{k: v for k, v in cfg.items() if k in known})
+    # Fallback: infer from weights
+    target_modules: list[str] = []
+    r = 4
+    for key in weights:
+        if key.endswith(".lora_A"):
+            leaf = key.split(".")[-2]
+            if leaf not in target_modules:
+                target_modules.append(leaf)
+            r = weights[key].shape[0]
+    return NLLoRAConfig(r=r, target_modules=target_modules)
+
+
+def _build_gram_lora_config(weights: dict, cfg: dict) -> GramLoRAConfig:
+    """Infer GramLoRAConfig from gram_lora_config.json and weight keys."""
+    known = set(GramLoRAConfig.__dataclass_fields__)
+    if cfg:
+        return GramLoRAConfig(**{k: v for k, v in cfg.items() if k in known})
+    # Fallback: infer from weights
+    target_modules: list[str] = []
+    r = 4
+    init_s = 0.01
+    for key in weights:
+        if key.endswith(".lora_A"):
+            leaf = key.split(".")[-2]
+            if leaf not in target_modules:
+                target_modules.append(leaf)
+            r = weights[key].shape[0]
+        elif key.endswith(".scale"):
+            init_s = float(weights[key])
+    return GramLoRAConfig(r=r, init_s=abs(init_s) or 0.01, target_modules=target_modules)
 
 
 def _build_cross_lora_config(weights: dict) -> CrossLoRAConfig:
@@ -164,17 +209,22 @@ def load_adapter(
     # ── Detect adapter type ───────────────────────────────────────────────
     adapter_type = _detect_adapter_type(checkpoint_dir, state_dict)
 
-    rolora_cfg_path   = os.path.join(checkpoint_dir, "rolora_config.json")
-    training_cfg_path = os.path.join(checkpoint_dir, "training_config.json")
+    rolora_cfg_path    = os.path.join(checkpoint_dir, "rolora_config.json")
+    nlora_cfg_path     = os.path.join(checkpoint_dir, "nlora_config.json")
+    gram_cfg_path      = os.path.join(checkpoint_dir, "gram_lora_config.json")
+    training_cfg_path  = os.path.join(checkpoint_dir, "training_config.json")
 
     rolora_cfg_dict   = _load_json(rolora_cfg_path)   if os.path.isfile(rolora_cfg_path)   else {}
+    nlora_cfg_dict    = _load_json(nlora_cfg_path)    if os.path.isfile(nlora_cfg_path)    else {}
+    gram_cfg_dict     = _load_json(gram_cfg_path)     if os.path.isfile(gram_cfg_path)     else {}
     training_cfg_dict = _load_json(training_cfg_path) if os.path.isfile(training_cfg_path) else {}
 
-    # CrossLoRA does not support merge — warn early before any loading
-    if merge and adapter_type == "cross_lora":
+    # Only LoRA supports merge; warn and skip for all others
+    _no_merge_types = {"cross_lora", "nl_lora", "gram_lora", "rolora"}
+    if merge and adapter_type in _no_merge_types:
         warnings.warn(
-            "merge=True is not supported for CrossLoRA (σ is input-dependent — "
-            "no closed-form ΔW exists).  The adapter will be loaded without merging.",
+            f"merge=True is not supported for {adapter_type!r} (the forward pass is "
+            "input-dependent — no closed-form ΔW exists).  Loading without merging.",
             UserWarning,
             stacklevel=2,
         )
@@ -214,11 +264,27 @@ def load_adapter(
             f"alpha={adapter_cfg.alpha}  "
             f"modules={adapter_cfg.target_modules}"
         )
+    elif adapter_type == "nl_lora":
+        adapter_cfg = _build_nl_lora_config(state_dict, nlora_cfg_dict)
+        inject_nl_lora(model, adapter_cfg)
+        print(
+            f"Injected NLLoRA  r={adapter_cfg.r}  "
+            f"alpha={adapter_cfg.alpha}  "
+            f"modules={adapter_cfg.target_modules}"
+        )
     elif adapter_type == "cross_lora":
         adapter_cfg = _build_cross_lora_config(state_dict)
         inject_cross_lora(model, adapter_cfg)
         print(
             f"Injected CrossLoRA  r={adapter_cfg.r}  "
+            f"init_s={adapter_cfg.init_s}  "
+            f"modules={adapter_cfg.target_modules}"
+        )
+    elif adapter_type == "gram_lora":
+        adapter_cfg = _build_gram_lora_config(state_dict, gram_cfg_dict)
+        inject_gram_lora(model, adapter_cfg)
+        print(
+            f"Injected GramLoRA  r={adapter_cfg.r}  "
             f"init_s={adapter_cfg.init_s}  "
             f"modules={adapter_cfg.target_modules}"
         )

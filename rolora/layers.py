@@ -1,46 +1,47 @@
 """
-RoLoRA, LoRA, and CrossLoRA linear layers.
+RoLoRA, LoRA, NLLoRA, CrossLoRA, and GramLoRA linear layers.
 
-RoLoRA forward (efficient):
-    output = W·x  +  (α/r) · (W·A) · (tanh(B)·x)
+All adapters share the no-op guarantee: output delta = 0 at initialisation.
 
-Derivation of the efficient form
-─────────────────────────────────
-The closed-form weight is  W_eff = W (I + s·A·tanh(B))
-where s = α/r, A ∈ ℝ^{in×r}, B ∈ ℝ^{r×in}.
+──────────────────────────────────────────────────────────────
+Adapter formulas
+──────────────────────────────────────────────────────────────
+RoLoRA (Rotational LoRA):
+    output = W·x  +  s · (W·A) · tanh(B·x / √r)
+    A ∈ ℝ^{in×r}, B ∈ ℝ^{r×in}, s = α/r
+    tanh is applied to the INPUT projection B·x — making the update
+    a nonlinear function of x while preserving the W-column-space structure.
+    No-op: B=0 → tanh(0)=0 → delta=0.  merge_weights: NOT supported.
 
-W_eff · x  =  W·x + s · W·A·tanh(B)·x
-           =  W·x + s · (W·A) · (tanh(B)·x)
-                    ↑(out×r)   ↑(r,)
+LoRA (Standard LoRA, Hu et al. 2021):
+    output = (W + α/r · B_lora @ A_lora) x + bias
+    Linear, mergeable.
 
-This avoids the (in × in) materialisation and runs in
-O(batch · (in·r + r·out)) — identical complexity to standard LoRA.
+NLLoRA (Nonlinear LoRA):
+    output = W·x  +  (α/r) · lora_B · tanh(lora_A · x / √r)
+    Same shape as LoRA but with tanh nonlinearity between A and B.
+    No-op: lora_B=0 → delta=0.  merge_weights: NOT supported.
 
-Weight merge (for inference):
-    W_merged = W + s · (W·A) · tanh(B)   [= (out×r)·(r×in) = out×in]
+CrossLoRA:
+    output = W·x  +  s · lora_B · tanh(lora_A · x / √r)
+                  +  s² · (adapter @ W) @ W^T
+    tanh version (replaces softmax), with learnable scale s and W·W^T cross-term.
+    No-op: lora_B=0 → delta=0.  merge_weights: NOT supported.
 
-CrossLoRA forward:
-    output = W·x  +  s · A · σ(B·x / √r)          ← free adapter
-                  +  s² · W·A · σ(B·x / √r)        ← W-amplified cross-term
+GramLoRA (Linear CrossLoRA):
+    output = W·x  +  s · lora_B · (lora_A · x / √r)
+                  +  s² · (adapter @ W) @ W^T
+    CrossLoRA without nonlinearity. The LoRA + W·W^T Gram amplification.
+    No-op: lora_B=0 → delta=0.  merge_weights: NOT supported.
 
-    B  ∈ ℝ^{r×in}   (lora_A in code)  Kaiming init
-    A  ∈ ℝ^{out×r}  (lora_B in code)  zero  init  → no-op at init
-    s               learnable scalar,  init_s
-    σ               softmax over the r dimension
-
-    Cross-term delivers two properties at once:
-      • free A removes the column-space constraint that limited RoLoRA
-      • W-amplification routes the adapter through W's learned features
-
-    merge_weights() is NOT supported: σ is input-dependent, so there is no
-    closed-form ΔW to fold into the base weight.
-
-Parameter count comparison (square layers, d_in ≈ d_out = d):
-    Standard LoRA : r(d_in + d_out) ≈ 2rd
-    RoLoRA        : r(d_in + d_in)  = 2rd  ← same for square layers
-    CrossLoRA     : r(d_in + d_out) ≈ 2rd  ← same as LoRA; +1 scalar (s)
-    For FFN-up (d_out = 4d):
-        Standard LoRA: 5rd   RoLoRA: 2rd   CrossLoRA: 5rd
+──────────────────────────────────────────────────────────────
+Parameter count (square layers, d_in ≈ d_out = d)
+──────────────────────────────────────────────────────────────
+    LoRA    : r(d_in + d_out) ≈ 2rd
+    RoLoRA  : r(d_in + d_in)  = 2rd  (A and B both in input space)
+    NLLoRA  : r(d_in + d_out) ≈ 2rd  (same as LoRA)
+    CrossLoRA: r(d_in + d_out) ≈ 2rd + 1 (scale)
+    GramLoRA : r(d_in + d_out) ≈ 2rd + 1 (scale)
 """
 
 from __future__ import annotations
@@ -55,14 +56,21 @@ import torch.nn.functional as F
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# RoLoRA
+# RoLoRA — input-dependent tanh, W-column-space structure
 # ─────────────────────────────────────────────────────────────────────────────
 
 class RoLoRALinear(nn.Module):
     """
     Linear layer with RoLoRA adaptation.
 
-    Computes: W(I + α/r · A @ tanh(B)) x + bias
+    Computes: W·x + (α/r) · (W·A) · tanh(B·x / √r)
+
+    Unlike the original RoLoRA which applied tanh to the static matrix B,
+    this version applies tanh to the projected input B·x, making the update
+    a true nonlinear function of x (richer per-parameter expressivity).
+
+    No-op at init: B=0 → tanh(0)=0 → delta=0.
+    merge_weights: NOT supported (tanh(B·x/√r) is input-dependent).
 
     Attributes
     ----------
@@ -70,7 +78,7 @@ class RoLoRALinear(nn.Module):
     lora_A   : trainable, shape (in, r)
     lora_B   : trainable, shape (r, in)
     scaling  : float scalar = alpha / r
-    merged   : bool — True after merge_weights() is called
+    merged   : always False (merge not supported)
     """
 
     def __init__(
@@ -93,45 +101,38 @@ class RoLoRALinear(nn.Module):
         self.skew_symmetric = skew_symmetric
         self.merged = False
 
-        # These are set by from_linear(); declare with dummy shapes for now
         self.weight: nn.Parameter  # (out, in) — frozen
-        self.bias: Optional[nn.Parameter]  # (out,) or None — frozen
+        self.bias: Optional[nn.Parameter]
 
-        # Trainable low-rank matrices
+        # lora_A: (in, r)  lora_B: (r, in)
         self.lora_A = nn.Parameter(torch.empty(in_features, r))
         self.lora_B = nn.Parameter(torch.empty(r, in_features))
 
         self.lora_dropout = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
-        self._cached_delta: Optional[torch.Tensor] = None  # saved at merge time
+        self._cached_delta: Optional[torch.Tensor] = None  # unused, kept for API compat
 
         self._init_parameters(init_A, init_B)
 
         if skew_symmetric and in_features > 512:
             warnings.warn(
                 "skew_symmetric=True materialises an (in×in) matrix during forward. "
-                f"in_features={in_features} may be slow. Consider using it only for small layers.",
+                f"in_features={in_features} may be slow.",
                 UserWarning,
                 stacklevel=2,
             )
-
-    # ── Initialisation ────────────────────────────────────────────────────
 
     def _init_parameters(self, init_A: str, init_B: str) -> None:
         if init_A == "kaiming":
             nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
         elif init_A == "orthogonal":
-            # Orthonormal columns: best geometric diversity from the start
             nn.init.orthogonal_(self.lora_A)
         elif init_A == "gaussian":
             nn.init.normal_(self.lora_A, std=1.0 / math.sqrt(self.r))
 
         if init_B == "zeros":
-            # Zero-init B → tanh(0)=0 → A@tanh(B)=0 → W_eff = W at step 0
             nn.init.zeros_(self.lora_B)
         elif init_B == "gaussian_small":
             nn.init.normal_(self.lora_B, std=0.01)
-
-    # ── Factory ───────────────────────────────────────────────────────────
 
     @classmethod
     def from_linear(
@@ -144,7 +145,6 @@ class RoLoRALinear(nn.Module):
         init_A: str = "kaiming",
         init_B: str = "zeros",
     ) -> "RoLoRALinear":
-        """Build a RoLoRALinear by copying and freezing a nn.Linear."""
         layer = cls(
             in_features=linear.in_features,
             out_features=linear.out_features,
@@ -156,114 +156,74 @@ class RoLoRALinear(nn.Module):
             init_B=init_B,
         )
         layer.weight = nn.Parameter(linear.weight.data.clone(), requires_grad=False)
-        if linear.bias is not None:
-            layer.bias = nn.Parameter(linear.bias.data.clone(), requires_grad=False)
-        else:
-            layer.bias = None
+        layer.bias = (
+            nn.Parameter(linear.bias.data.clone(), requires_grad=False)
+            if linear.bias is not None else None
+        )
         return layer
-
-    # ── Forward ───────────────────────────────────────────────────────────
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.merged:
             return F.linear(x, self.weight, self.bias)
 
-        # Base branch: W·x
         base_out = F.linear(x, self.weight, self.bias)
 
         if self.skew_symmetric:
-            # Antisymmetrise the update so I + s·S is approximately orthogonal.
-            # Materialises (in × in) — intended only for small layers.
+            # Skew-symmetric mode uses the static tanh(B) formula
+            # (input-dependent version cannot be skew-symmetrised).
             tb = torch.tanh(self.lora_B)               # (r, in)
             AtB = self.lora_A @ tb                     # (in, in)
-            S = (AtB - AtB.T) * 0.5                    # skew-symmetric part
-            # W·S·x  =  W·(S·x)
-            Sx = F.linear(x, S)                        # (batch, in)  via x @ S.T = x @ (-S) — but S is skew, S.T = -S
-            # Actually F.linear(x, S) = x @ S.T. For skew S, S.T = -S.
-            # We want W @ S @ x = W @ (x @ S.T).T ... let's be explicit:
+            S = (AtB - AtB.T) * 0.5
             Sx = x @ S.T                               # (batch, in)
-            lora_out = F.linear(Sx, self.weight)       # (batch, out) = W @ Sx
+            lora_out = F.linear(Sx, self.weight)       # (batch, out)
         else:
-            # Efficient: (W·A)·(tanh(B)·x)
-            # Step 1 — apply tanh(B) to x: (batch, r)
-            tb = torch.tanh(self.lora_B)               # (r, in)
-            mid = self.lora_dropout(F.linear(x, tb))   # (batch, ..., r)
+            # Input-dependent: tanh(B·x / √r)
+            # Step 1 — project x to r-dim with B, apply tanh
+            mid = torch.tanh(
+                F.linear(self.lora_dropout(x), self.lora_B) / math.sqrt(self.r)
+            )   # (batch, ..., r)
 
-            # Step 2 — apply (W·A)^T to mid: (batch, out)
-            # W·A  is (out, r).  F.linear(mid, W·A) = mid @ (W·A)^T = (batch, out).
+            # Step 2 — project through (W·A)^T to output space
             wa = self.weight @ self.lora_A             # (out, r)
             lora_out = F.linear(mid, wa)               # (batch, ..., out)
 
         return base_out + self.scaling * lora_out
 
-    # ── Weight utilities ──────────────────────────────────────────────────
-
-    def get_delta_weight(self) -> torch.Tensor:
-        """Compute the effective weight increment: s · W·A·tanh(B) ∈ ℝ^{out×in}."""
-        wa = self.weight @ self.lora_A                 # (out, r)
-        return self.scaling * (wa @ torch.tanh(self.lora_B))   # (out, in)
-
     def merge_weights(self) -> None:
-        """Fold the adaptation into the base weight for zero-overhead inference.
-
-        The exact delta is cached so that unmerge_weights() can subtract it
-        precisely — important because get_delta_weight() uses self.weight,
-        which would be different (merged) at unmerge time.
-        """
-        if self.merged:
-            return
-        with torch.no_grad():
-            self._cached_delta = self.get_delta_weight()
-            self.weight.data.add_(self._cached_delta)
-        self.merged = True
+        warnings.warn(
+            "RoLoRALinear.merge_weights() is not supported: tanh(B·x/√r) is "
+            "input-dependent — no closed-form ΔW exists.  Skipping.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     def unmerge_weights(self) -> None:
-        """Reverse merge_weights (useful for continued training after inference)."""
-        if not self.merged:
-            return
-        if self._cached_delta is None:
-            # Fallback: recompute from merged weight (less accurate)
-            delta = self.scaling * (self.weight @ self.lora_A) @ torch.tanh(self.lora_B)
-            # Need the original delta; solve: W_orig = W_merged - delta_orig
-            # But W_merged = W_orig + s*W_orig@A@tanh(B) = W_orig(I + s*A*tanh(B))
-            # So W_orig = W_merged @ inv(I + s*A@tanh(B)) — expensive.
-            # We approximate by using W_merged in place of W_orig (small error).
-            with torch.no_grad():
-                self.weight.data.sub_(delta)
-        else:
-            with torch.no_grad():
-                self.weight.data.sub_(self._cached_delta)
-            self._cached_delta = None
-        self.merged = False
-
-    # ── Diagnostics ───────────────────────────────────────────────────────
+        pass  # nothing to unmerge
 
     def tanh_saturation_fraction(self) -> float:
-        """Fraction of B entries where |B_ij| > 2 (tanh gradient < 0.07).
+        """Fraction of lora_B entries with |B_ij| > 2.
 
-        High saturation slows learning on B; a value > 0.3 suggests
-        the learning rate on B is too large or alpha/r is too high.
+        Proxy for expected tanh saturation: when |B_ij| is large,
+        the pre-activation B·x/√r is likely saturated for typical inputs.
         """
         with torch.no_grad():
             return (self.lora_B.abs() > 2.0).float().mean().item()
 
     def update_norm(self) -> float:
-        """Frobenius norm of the weight update ||s·W·A·tanh(B)||_F."""
+        """Proxy for ||ΔW||: s · ||W·A||_F · ||tanh(B)||_F / √r."""
         with torch.no_grad():
-            return self.get_delta_weight().norm().item()
+            wa = self.weight @ self.lora_A
+            tb = torch.tanh(self.lora_B)
+            return self.scaling * (wa.norm() * tb.norm() / math.sqrt(self.r)).item()
 
     def parameter_count(self) -> dict:
         frozen = self.weight.numel() + (self.bias.numel() if self.bias is not None else 0)
-        return {
-            "trainable": self.lora_A.numel() + self.lora_B.numel(),
-            "frozen": frozen,
-        }
+        return {"trainable": self.lora_A.numel() + self.lora_B.numel(), "frozen": frozen}
 
     def extra_repr(self) -> str:
         return (
             f"in={self.in_features}, out={self.out_features}, "
-            f"r={self.r}, scale={self.scaling:.4g}, "
-            f"skew_sym={self.skew_symmetric}, merged={self.merged}"
+            f"r={self.r}, scale={self.scaling:.4g}, skew_sym={self.skew_symmetric}"
         )
 
 
@@ -298,10 +258,9 @@ class LoRALinear(nn.Module):
         self.scaling = alpha / r
         self.merged = False
 
-        self.weight: nn.Parameter  # (out, in) — frozen
+        self.weight: nn.Parameter
         self.bias: Optional[nn.Parameter]
 
-        # A: (r, in)  B: (out, r)
         self.lora_A = nn.Parameter(torch.empty(r, in_features))
         self.lora_B = nn.Parameter(torch.zeros(out_features, r))
 
@@ -323,22 +282,20 @@ class LoRALinear(nn.Module):
         layer.weight = nn.Parameter(linear.weight.data.clone(), requires_grad=False)
         layer.bias = (
             nn.Parameter(linear.bias.data.clone(), requires_grad=False)
-            if linear.bias is not None
-            else None
+            if linear.bias is not None else None
         )
         return layer
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.merged:
             return F.linear(x, self.weight, self.bias)
-
         base_out = F.linear(x, self.weight, self.bias)
         mid = self.lora_dropout(F.linear(x, self.lora_A))   # (batch, r)
-        lora_out = F.linear(mid, self.lora_B)                # (batch, out)
+        lora_out = F.linear(mid, self.lora_B)               # (batch, out)
         return base_out + self.scaling * lora_out
 
     def get_delta_weight(self) -> torch.Tensor:
-        return self.scaling * (self.lora_B @ self.lora_A)    # (out, in)
+        return self.scaling * (self.lora_B @ self.lora_A)   # (out, in)
 
     def merge_weights(self) -> None:
         if self.merged:
@@ -363,10 +320,7 @@ class LoRALinear(nn.Module):
 
     def parameter_count(self) -> dict:
         frozen = self.weight.numel() + (self.bias.numel() if self.bias is not None else 0)
-        return {
-            "trainable": self.lora_A.numel() + self.lora_B.numel(),
-            "frozen": frozen,
-        }
+        return {"trainable": self.lora_A.numel() + self.lora_B.numel(), "frozen": frozen}
 
     def extra_repr(self) -> str:
         return (
@@ -376,43 +330,135 @@ class LoRALinear(nn.Module):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# CrossLoRA — free adapter + W·W^T-amplified cross-term
+# NLLoRA — LoRA with tanh nonlinearity
+# ─────────────────────────────────────────────────────────────────────────────
+
+class NLLoRALinear(nn.Module):
+    """
+    Nonlinear LoRA: standard LoRA with a tanh nonlinearity between the two
+    low-rank matrices.
+
+    Computes: W·x  +  (α/r) · lora_B · tanh(lora_A · x / √r)
+
+    lora_A ∈ ℝ^{r × in}   (Kaiming init)  — input projection
+    lora_B ∈ ℝ^{out × r}  (zeros  init)   — output projection → no-op at t=0
+
+    The tanh makes the update a nonlinear function of x: unlike LoRA, NLLoRA
+    cannot be expressed as a static ΔW, enabling strictly richer adaptation
+    per parameter.
+
+    merge_weights: NOT supported (tanh(lora_A·x/√r) is input-dependent).
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        r: int = 4,
+        alpha: float = 1.0,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+
+        self.in_features  = in_features
+        self.out_features = out_features
+        self.r = r
+        self.scaling = alpha / r
+
+        self.weight: nn.Parameter
+        self.bias: Optional[nn.Parameter]
+
+        self.lora_A = nn.Parameter(torch.empty(r, in_features))   # (r, in)
+        self.lora_B = nn.Parameter(torch.zeros(out_features, r))  # (out, r)
+
+        self.lora_dropout = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
+
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+        nn.init.zeros_(self.lora_B)
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        r: int = 4,
+        alpha: float = 1.0,
+        dropout: float = 0.0,
+    ) -> "NLLoRALinear":
+        layer = cls(linear.in_features, linear.out_features, r=r, alpha=alpha, dropout=dropout)
+        layer.weight = nn.Parameter(linear.weight.data.clone(), requires_grad=False)
+        layer.bias = (
+            nn.Parameter(linear.bias.data.clone(), requires_grad=False)
+            if linear.bias is not None else None
+        )
+        return layer
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        base_out = F.linear(x, self.weight, self.bias)
+
+        # h = tanh(A·x / √r),  shape (..., r)
+        h = torch.tanh(
+            F.linear(self.lora_dropout(x), self.lora_A) / math.sqrt(self.r)
+        )
+        # output_delta = B·h,  shape (..., out)
+        lora_out = F.linear(h, self.lora_B)
+
+        return base_out + self.scaling * lora_out
+
+    def merge_weights(self) -> None:
+        warnings.warn(
+            "NLLoRALinear.merge_weights() is not supported: tanh(lora_A·x/√r) "
+            "is input-dependent — no closed-form ΔW exists.  Skipping.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    def unmerge_weights(self) -> None:
+        pass
+
+    def update_norm(self) -> float:
+        """Proxy: s · ||lora_B @ lora_A||_F / r (using E[tanh] ≈ 0.5 heuristic)."""
+        with torch.no_grad():
+            return 0.5 * self.scaling * (self.lora_B @ self.lora_A).norm().item()
+
+    def parameter_count(self) -> dict:
+        frozen = self.weight.numel() + (self.bias.numel() if self.bias is not None else 0)
+        return {"trainable": self.lora_A.numel() + self.lora_B.numel(), "frozen": frozen}
+
+    def extra_repr(self) -> str:
+        return (
+            f"in={self.in_features}, out={self.out_features}, "
+            f"r={self.r}, scale={self.scaling:.4g}"
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CrossLoRA — free adapter + W·W^T-amplified cross-term (tanh version)
 # ─────────────────────────────────────────────────────────────────────────────
 
 class CrossLoRALinear(nn.Module):
     """
-    Linear layer with CrossLoRA adaptation.
+    Linear layer with CrossLoRA adaptation (tanh nonlinearity).
 
     Forward
     ───────
-        h       = σ(B·x / √r)                    (batch, r)   attention weights
+        h       = tanh(B·x / √r)                 (batch, r)
         adapter = A · h                           (batch, out) free adapter output
-        cross   = (adapter @ W) @ W.T             (batch, out) W·W^T amplification
+        cross   = (adapter @ W) @ W^T             (batch, out) W·W^T amplification
         output  = W·x + s·adapter + s²·cross
 
-    where σ = softmax over the r dimension.
-
-    The cross-term (adapter @ W) @ W.T computes the output-space Gram matrix
-    W·W^T applied to the adapter.  For square W this equals W applied twice; for
-    rectangular W it projects through W^T then back through W, amplifying the
-    directions in W's range.  Two sequential matmuls, no (out×out) materialisation.
-
-    Parameters
-    ----------
     lora_A : (r, in_features)   input  projection B — Kaiming init
     lora_B : (out_features, r)  output projection A — zero   init → no-op at t=0
     scale  : learnable scalar, initialised to init_s
 
     Gradient flow
     ─────────────
-    lora_B: ∂L/∂B = s·(I + s·WW^T)^T·∇_out·h^T   — non-zero from step 1 (σ > 0 always)
-    lora_A: ∂L/∂A ∝ B^T·…·∂σ/∂(Ax/√r)             — zero until B≠0, then step 2+
+    lora_B: gets gradient from step 1 (h ≠ 0 after init, as lora_A is kaiming)
+    lora_A: gets gradient once lora_B ≠ 0
 
     Notes
     ─────
-    • merge_weights() is NOT supported — σ is input-dependent, no closed-form ΔW.
-    • s² keeps the cross-term negligible early in training; both terms grow together
-      as s is learned.
+    • merge_weights() is NOT supported — tanh is input-dependent, no closed-form ΔW.
+    • s² keeps the cross-term negligible early; both terms grow together as s is learned.
     """
 
     def __init__(
@@ -429,21 +475,16 @@ class CrossLoRALinear(nn.Module):
         self.out_features = out_features
         self.r = r
 
-        self.weight: nn.Parameter   # (out, in) — frozen, set by from_linear
+        self.weight: nn.Parameter
         self.bias:   Optional[nn.Parameter]
 
-        # Input projection B: (r, in) — Kaiming init
         self.lora_A = nn.Parameter(torch.empty(r, in_features))
-        # Output projection A: (out, r) — zero init guarantees no-op at t=0
         self.lora_B = nn.Parameter(torch.zeros(out_features, r))
-        # Learnable scale s — starts small so s² cross-term is negligible
         self.scale  = nn.Parameter(torch.tensor(float(init_s)))
 
         self.lora_dropout = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
 
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
-
-    # ── Factory ───────────────────────────────────────────────────────────
 
     @classmethod
     def from_linear(
@@ -453,7 +494,6 @@ class CrossLoRALinear(nn.Module):
         init_s: float = 0.01,
         dropout: float = 0.0,
     ) -> "CrossLoRALinear":
-        """Build a CrossLoRALinear from an existing nn.Linear (frozen)."""
         layer = cls(
             in_features=linear.in_features,
             out_features=linear.out_features,
@@ -468,66 +508,169 @@ class CrossLoRALinear(nn.Module):
         )
         return layer
 
-    # ── Forward ───────────────────────────────────────────────────────────
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base_out = F.linear(x, self.weight, self.bias)
 
-        # h = σ(B·x / √r),  shape (..., r)
-        h = F.softmax(
-            F.linear(self.lora_dropout(x), self.lora_A) / math.sqrt(self.r),
-            dim=-1,
+        # h = tanh(B·x / √r),  shape (..., r)
+        h = torch.tanh(
+            F.linear(self.lora_dropout(x), self.lora_A) / math.sqrt(self.r)
         )
 
         # adapter = A·h,  shape (..., out)
         adapter = F.linear(h, self.lora_B)
 
         # cross = W·W^T · adapter via two matmuls (no large square materialisation)
-        # Step 1: (..., out) @ (out, in) → (..., in)
-        # Step 2: (..., in)  @ (in, out) → (..., out)
         cross = (adapter @ self.weight) @ self.weight.T
 
         s = self.scale
         return base_out + s * adapter + s * s * cross
 
-    # ── Diagnostics ───────────────────────────────────────────────────────
+    def merge_weights(self) -> None:
+        warnings.warn(
+            "CrossLoRALinear.merge_weights() is not supported: tanh(lora_A·x/√r) "
+            "is input-dependent — no closed-form ΔW exists.  Skipping.",
+            UserWarning,
+            stacklevel=2,
+        )
 
-    def softmax_peakedness(self) -> float:
-        """
-        Average maximum softmax probability using the lora_A self-similarity matrix.
+    def unmerge_weights(self) -> None:
+        pass
 
-        Range: [1/r, 1.0]
-          1/r  → uniform routing (adapter not yet selective)
-          ~1.0 → sparse routing  (each input maps to one dominant direction)
-        """
+    def tanh_saturation_fraction(self) -> float:
+        """Fraction of lora_A entries with |A_ij| > 2 (proxy for saturation)."""
         with torch.no_grad():
-            gram = F.softmax(
-                self.lora_A @ self.lora_A.T / math.sqrt(self.r), dim=-1,
-            )  # (r, r)
-            return gram.max(dim=-1).values.mean().item()
+            return (self.lora_A.abs() > 2.0).float().mean().item()
 
     def update_norm(self) -> float:
-        """
-        Proxy for ||ΔW||_F using the uniform-σ approximation  E[σ] ≈ 1/r.
-
-        free  proxy : s   · ||lora_B @ lora_A||_F / r
-        cross proxy : s²  · ||W^T · lora_B @ lora_A / r||_F   (applied via W^T)
-        """
         with torch.no_grad():
             s      = self.scale.abs().item()
-            approx = self.lora_B @ self.lora_A / self.r           # (out, in)
+            approx = self.lora_B @ self.lora_A / self.r
             free   = s   * approx.norm().item()
-            # W^T·approx^T: (in, out) @ (out, in)^T = (in, in) — too big for large models.
-            # Use ||W||_F as a spectral proxy instead.
             cross  = s*s * self.weight.norm().item() * approx.norm().item()
             return free + cross
 
     def parameter_count(self) -> dict:
         frozen = self.weight.numel() + (self.bias.numel() if self.bias is not None else 0)
-        return {
-            "trainable": self.lora_A.numel() + self.lora_B.numel() + 1,  # +1 for scale
-            "frozen":    frozen,
-        }
+        return {"trainable": self.lora_A.numel() + self.lora_B.numel() + 1, "frozen": frozen}
+
+    def extra_repr(self) -> str:
+        return (
+            f"in={self.in_features}, out={self.out_features}, "
+            f"r={self.r}, scale={self.scale.item():.4g}"
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GramLoRA — CrossLoRA without nonlinearity (LoRA + W·W^T cross-term)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class GramLoRALinear(nn.Module):
+    """
+    Linear GramLoRA: CrossLoRA without the tanh nonlinearity.
+
+    Forward
+    ───────
+        h       = lora_A · x / √r                (batch, r)   linear projection
+        adapter = lora_B · h                      (batch, out) ≡ (s/√r)·LoRA update
+        cross   = (adapter @ W) @ W^T             (batch, out) W·W^T amplification
+        output  = W·x + s·adapter + s²·cross
+
+    Interpretation: standard LoRA (scaled by s/√r) plus a Gram-matrix-amplified
+    cross-term that routes the adapter through W's learned feature directions.
+    "Like a LoRA with an additional W·A·B term."
+
+    lora_A : (r, in_features)   — Kaiming init
+    lora_B : (out_features, r)  — zero   init → no-op at t=0
+    scale  : learnable scalar, initialised to init_s
+
+    merge_weights: NOT supported (s² cross-term involves W·W^T amplification;
+    collapsing it to static ΔW requires materialising an (out×out) Gram matrix).
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        r: int = 4,
+        init_s: float = 0.01,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+
+        self.in_features  = in_features
+        self.out_features = out_features
+        self.r = r
+
+        self.weight: nn.Parameter
+        self.bias:   Optional[nn.Parameter]
+
+        self.lora_A = nn.Parameter(torch.empty(r, in_features))
+        self.lora_B = nn.Parameter(torch.zeros(out_features, r))
+        self.scale  = nn.Parameter(torch.tensor(float(init_s)))
+
+        self.lora_dropout = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
+
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        r: int = 4,
+        init_s: float = 0.01,
+        dropout: float = 0.0,
+    ) -> "GramLoRALinear":
+        layer = cls(
+            in_features=linear.in_features,
+            out_features=linear.out_features,
+            r=r,
+            init_s=init_s,
+            dropout=dropout,
+        )
+        layer.weight = nn.Parameter(linear.weight.data.clone(), requires_grad=False)
+        layer.bias   = (
+            nn.Parameter(linear.bias.data.clone(), requires_grad=False)
+            if linear.bias is not None else None
+        )
+        return layer
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        base_out = F.linear(x, self.weight, self.bias)
+
+        # h = A·x / √r  (linear — no activation),  shape (..., r)
+        h = F.linear(self.lora_dropout(x), self.lora_A) / math.sqrt(self.r)
+
+        # adapter = B·h,  shape (..., out)
+        adapter = F.linear(h, self.lora_B)
+
+        # cross = W·W^T · adapter
+        cross = (adapter @ self.weight) @ self.weight.T
+
+        s = self.scale
+        return base_out + s * adapter + s * s * cross
+
+    def merge_weights(self) -> None:
+        warnings.warn(
+            "GramLoRALinear.merge_weights() is not supported: the s²·W·W^T cross-term "
+            "requires materialising an (out×out) Gram matrix.  Skipping.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    def unmerge_weights(self) -> None:
+        pass
+
+    def update_norm(self) -> float:
+        with torch.no_grad():
+            s      = self.scale.abs().item()
+            approx = self.lora_B @ self.lora_A / self.r
+            free   = s   * approx.norm().item()
+            cross  = s*s * self.weight.norm().item() * approx.norm().item()
+            return free + cross
+
+    def parameter_count(self) -> dict:
+        frozen = self.weight.numel() + (self.bias.numel() if self.bias is not None else 0)
+        return {"trainable": self.lora_A.numel() + self.lora_B.numel() + 1, "frozen": frozen}
 
     def extra_repr(self) -> str:
         return (
